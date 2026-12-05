@@ -75,6 +75,27 @@ def test_refresh_adopts_result_written_before_crash(monkeypatch: pytest.MonkeyPa
     assert jobs.refresh_state(job_id)["status"] == "succeeded"
 
 
+@pytest.mark.parametrize(("result", "expected"), [
+    ({"status": "completed", "ok": True}, "succeeded"),
+    ({"status": "needs_clarification", "ok": True}, "succeeded"),
+    ({"status": "needs_user_input", "ok": True}, "succeeded"),
+    ({"status": "running", "ok": True}, "succeeded"),
+    ({"status": "stopped", "ok": False}, "failed"),
+    ({"status": "failed", "ok": True}, "failed"),
+    ({"status": "cancelled", "ok": True}, "cancelled"),
+    ({"status": "completed", "ok": 1}, "orphaned"),
+])
+def test_refresh_adopts_durable_tool_outcome_after_worker_exit(monkeypatch, result, expected):
+    job_id = jobs.create_job("deep_research", {})
+    jobs.update_state(job_id, status="running", pid=4_000_000, pid_created=1)
+    jobs.write_result(job_id, result)
+    monkeypatch.setattr(jobs, "process_alive", lambda pid, created: False)
+    state = jobs.refresh_state(job_id)
+    assert state["status"] == expected
+    assert state["phase"] == ("worker_exited" if expected == "orphaned" else "done")
+    assert jobs.load_result(job_id) == result
+
+
 def test_list_jobs_labels_codex_threads() -> None:
     jobs.create_job("codex", {"thread_id": "01a07078-0000-7000-8000-0000000000e1", "thread_name": "demo-测试"})
     jobs.create_job("ask", {"prompt": "hello"})

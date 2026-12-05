@@ -38,6 +38,18 @@ ID_RESTART_GAP = 1_000_000
 _VERSION = 1
 
 
+def writes_locked(path: Path | None = None) -> bool:
+    """Allow a worker to deliver only when persisted state explicitly says unlocked."""
+    try:
+        raw = _read_bytes(path if path is not None else tg_dir() / STATE_FILE)
+        if raw is None:
+            return True
+        data = json.loads(raw.decode("utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        return True
+    return not isinstance(data, dict) or data.get("locked") is not False
+
+
 def _int(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 

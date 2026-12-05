@@ -29,7 +29,7 @@ from agent_telegram.paths import PACKAGE_ROOT, is_legacy_stored, relocate_stored
 
 TERMINAL_STATUSES = frozenset({"succeeded", "failed", "cancelled", "orphaned"})
 ACTIVE_STATUSES = frozenset({"queued", "running"})
-WEB_JOB_KINDS = frozenset({"ask", "review", "draw", "image_iterate", "paper_loop", "web_operation"})
+WEB_JOB_KINDS = frozenset({"ask", "deep_research", "review", "draw", "video", "image_iterate", "paper_loop", "web_operation"})
 MAX_DELEGATED_WEB_JOBS = 2
 JOB_ID_RE = re.compile(r"^atg-\d{6}-\d{6}-[a-z_]+-[0-9a-f]{6}$")
 _KIND_RE = re.compile(r"^[a-z_]+$")
@@ -359,6 +359,14 @@ def _spawn_worker(job_id: str) -> int:
 
 
 _SETTLED_LINEAGE_PATHS: set[Path] = set()
+_SETTLED_LINEAGE_LIMIT = 65536
+
+
+def _remember_settled_lineage(path: Path) -> None:
+    if len(_SETTLED_LINEAGE_PATHS) >= _SETTLED_LINEAGE_LIMIT:
+        for stale_path in list(_SETTLED_LINEAGE_PATHS)[: _SETTLED_LINEAGE_LIMIT // 4]:
+            _SETTLED_LINEAGE_PATHS.discard(stale_path)
+    _SETTLED_LINEAGE_PATHS.add(path)
 
 
 def cancel_delegated_web_jobs(parent_id: str) -> list[dict[str, Any]]:
@@ -376,25 +384,19 @@ def cancel_delegated_web_jobs(parent_id: str) -> list[dict[str, Any]]:
     if settled_marker in _SETTLED_LINEAGE_PATHS:
         return []
     if settled_marker.is_file():
-        if len(_SETTLED_LINEAGE_PATHS) > 4096:
-            _SETTLED_LINEAGE_PATHS.clear()
-        _SETTLED_LINEAGE_PATHS.add(settled_marker)
+        _remember_settled_lineage(settled_marker)
         return []
     from agent_telegram.locks import _exclusive_lock
 
     with _exclusive_lock(lineage.with_suffix(".lock")):
         if settled_marker.is_file():
-            if len(_SETTLED_LINEAGE_PATHS) > 4096:
-                _SETTLED_LINEAGE_PATHS.clear()
-            _SETTLED_LINEAGE_PATHS.add(settled_marker)
+            _remember_settled_lineage(settled_marker)
             return []
         lineage.with_suffix(".cancelled").touch(exist_ok=True)
         job_ids = _delegated_web_jobs(parent_id)
         if not job_ids:
             settled_marker.touch(exist_ok=True)
-            if len(_SETTLED_LINEAGE_PATHS) > 4096:
-                _SETTLED_LINEAGE_PATHS.clear()
-            _SETTLED_LINEAGE_PATHS.add(settled_marker)
+            _remember_settled_lineage(settled_marker)
             return []
     states = []
     failed = False
@@ -411,9 +413,7 @@ def cancel_delegated_web_jobs(parent_id: str) -> list[dict[str, Any]]:
         # stops remain visible to future broker sweeps until confirmed.
         if not failed and not _delegated_web_jobs(parent_id):
             settled_marker.touch(exist_ok=True)
-            if len(_SETTLED_LINEAGE_PATHS) > 4096:
-                _SETTLED_LINEAGE_PATHS.clear()
-            _SETTLED_LINEAGE_PATHS.add(settled_marker)
+            _remember_settled_lineage(settled_marker)
     return states
 
 
@@ -500,8 +500,15 @@ def refresh_state(job_id: str) -> dict[str, Any]:
     if state.get("status") not in ACTIVE_STATUSES:
         return state
     result = load_result(job_id)
-    if result is not None and result.get("status") in TERMINAL_STATUSES:
-        return update_state(job_id, status=result["status"], phase="done", finished_at=now_iso())
+    if result is not None:
+        result_status = result.get("status")
+        if isinstance(result_status, str) and result_status in TERMINAL_STATUSES:
+            return update_state(job_id, status=result_status, phase="done", finished_at=now_iso())
+        # Tool results can describe remote work that is still running even after
+        # the local worker has finished. The boolean records the worker outcome.
+        if isinstance(result.get("ok"), bool):
+            return update_state(job_id, status="succeeded" if result["ok"] else "failed",
+                                phase="done", finished_at=now_iso())
     return update_state(
         job_id,
         status="orphaned",

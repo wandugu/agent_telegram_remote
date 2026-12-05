@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import re
 import secrets
+import sys
 import threading
 import time
 import traceback
@@ -30,13 +31,15 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
+from subprocess import Popen
 from typing import Any
 
+from agent_telegram import distribution
 from agent_telegram.i18n import current, normalize, set_language, tr
 from agent_telegram.outputs import atomic_write_json
 from agent_telegram import codex_threads
 from agent_telegram.tgbridge import codex_ipc, codex_remote, headless, progress, quota, render
-from agent_telegram.tgbridge.config import Config, config_path, resolve_proxy, tg_dir
+from agent_telegram.tgbridge.config import REMOTE_ACTIONS, Config, _parse_config, config_path, public_url, resolve_proxy, tg_dir
 from agent_telegram.tgbridge.model import (ANTIGRAVITY, CLAUDE, CODEX, DSH, PI, ApprovalEvent, AttentionEvent, Event, ProgressEvent, Question, QuestionEvent, SessionView,
                     TurnEvent, session_key, split_key)
 from agent_telegram.tgbridge.state import BridgeState
@@ -49,6 +52,7 @@ READONLY_AGENTS = frozenset({ANTIGRAVITY, PI, DSH})
 SYSTEM_SENDERS = frozenset({777000, 1087968824, 136817688})
 BROADCAST_COMMANDS = frozenset({"list", "status", "help", "start", "lock", "lang"})
 SESSION_COMMANDS = frozenset({"read", "full", "stop", "mute", "unmute", "ask"})
+SESSION_WRITE_COMMANDS = frozenset({"stop", "new", "unlock"})
 ALLOWED_UPDATES = ["message", "callback_query", "my_chat_member", "chat_member"]
 CONFIRM_TTL_S = 600.0
 # PermissionRequest: Claude Code shows its dialog while the hook runs (the hook and the dialog
@@ -63,6 +67,9 @@ PERMISSION_LOCAL_MISSES = 2  # registry polls no longer "waiting" before the PC 
 PERMISSION_NO_DIALOG_S = 15.0  # an interactive session never showing "waiting" this long: nothing waits for it
 CARD_RETRY_S = 600.0  # leave a missing card to the PC after this long (owned runs have no dialog)
 ALLOW_ALL_TTL_S = 12 * 3600.0
+# Tools whose allowed call opens a second consent dialog in Claude Desktop that no hook reaches
+# (computer use: which apps, which access tier); Telegram can only point at it.
+LOCAL_CONSENT_TOOLS = frozenset({"mcp__computer-use__request_access"})
 ATTENTION_CARD_WAIT_STEPS = 6  # a permission alert looks for the hook's card for up to 3 s
 # Mid-turn messages: one Telegram message per turn, edited at most this often (edits share the
 # group's rate limit with pushes and approval cards); text arriving in between waits for the next edit.
@@ -128,8 +135,28 @@ OWNER_LOCK = "owner /lock"
 _COMMAND_RE = re.compile(r"^/([A-Za-z_]+)(?:@([A-Za-z0-9_]+))?(?:\s+(.*))?$", re.DOTALL)
 # Permission modes a run started from Telegram may use; auto and bypass become acceptEdits.
 _REMOTE_MODES = ("default", "acceptEdits", "plan", "dontAsk")
+_PENDING_REMOTE_ACTION = {"send": "send", "implement": "send", "stop": "stop", "new": "new"}
+_DISABLED_NOTICE_DEDUPE_S = 30.0
+_VALID_CALLBACK_ACTIONS = frozenset({
+    "ok", "now", "no", "lang", "perm", "ca", "q", "pl", "aa", "full", "read", "open", "mach", "nw",
+})
+_VALID_PERM_CHOICES = frozenset({"a", "d", "l", "v", "A", "b", "Y"})
+_VALID_CODEX_APPROVAL_OPS = frozenset({"a", "d", "l", "v"})
+_VALID_QUESTION_OPS = frozenset({"a", "k", "s", "r", "p", "n", "v", "l"})
 
-def _help() -> str:
+
+def _safe_question_op(op: str) -> str:
+    """Validate a question-card callback op code before auditing."""
+    if op in _VALID_QUESTION_OPS:
+        return op
+    if op.startswith("o") and op[1:].isdigit() and 0 <= int(op[1:]) < 20:
+        return "o"
+    return "invalid"
+
+
+def _help(actions: list[str] | None = None) -> str:
+    enabled = list(distribution.REMOTE_ACTIONS) if actions is None else list(actions)
+    actions_text = ", ".join(enabled) if enabled else tr('none')
     return (
         tr('<b>Usage</b>\n'
             '/list [n] — The n most recent sessions on this machine\n'
@@ -144,6 +171,7 @@ def _help() -> str:
             'Codex conversations on remote hosts (via local Codex Desktop) are view-only; sending and interrupting are unavailable\n'
             'Antigravity conversations are view-only: pushes and /list, /read, /full are supported; replies and /stop are refused')
         + tr('\n/lang [en|zh] — Show or change the language on every machine')
+        + tr('\nRemote actions enabled on this machine: {v0}', v0=actions_text)
     )
 
 
@@ -270,6 +298,10 @@ def text_digest(text: str) -> str:
 # --- runtime records -----------------------------------------------------------------------
 
 
+class _HeadlessLaunchRefused(Exception):
+    """Carries the confirmation card text when process creation is refused."""
+
+
 @dataclass
 class Pending:
     """A write waiting for the owner's tap on its confirmation card."""
@@ -283,6 +315,7 @@ class Pending:
     message_id: int | None = None  # the card
     thread_id: int | None = None
     extra: dict[str, Any] = field(default_factory=dict)
+    lock_epoch: int = 0
 
 
 @dataclass
@@ -317,6 +350,8 @@ class PermissionWait:
     last_error_code: int | None = None
     maybe_duplicate: bool = False  # a read failure may have hidden a successful Telegram send
     why: str = ""  # why the registry or presence says the PC decided
+    closed_inline: bool = False  # card already edited closed by the callback handler
+    cwd: str = ""  # session cwd for plain notices when action is revoked mid-wait
 
 
 @dataclass
@@ -528,6 +563,7 @@ class Bridge:
         api_factory: Callable[[str | None], BotAPI] | None = None,
         proxy: str | None = None,
         synchronous: bool = False,
+        remote_actions_source: Any = None,
     ) -> None:
         self.cfg = cfg
         self.state = state
@@ -542,6 +578,10 @@ class Bridge:
         self.api_factory = api_factory
         self.proxy = proxy
         self.synchronous = synchronous  # tests: handle updates inline
+        self._remote_actions_source = remote_actions_source
+        if (remote_actions_source is not None and hasattr(remote_actions_source, "set_log")
+                and getattr(remote_actions_source, "_log", None) is None):
+            remote_actions_source.set_log(self.log.line)
         self.codex: Any = None  # CodexSource, attached by attach_sources
         self.claude: Any = None  # ClaudeSource
         self.antigravity: Any = None  # AntigravitySource (view only)
@@ -552,6 +592,7 @@ class Bridge:
         self.stopping = threading.Event()
         self.exit_code = 0
         self.pending: dict[str, Pending] = {}
+        self._lock_epoch = 0
         self.permissions: dict[str, PermissionWait] = {}
         self.questions: dict[str, QuestionCard] = {}  # nonce -> open question card (Claude ones also wait in permissions)
         self.codex_approvals: dict[str, CodexApprovalCard] = {}
@@ -561,6 +602,8 @@ class Bridge:
         # gives way to a card, and is pushed when no card goes out.
         self._question_hooks: dict[tuple[str, str], tuple[float, str]] = {}
         self._closed_cards: OrderedDict[int, None] = OrderedDict()  # closed question cards (message ids)
+        self._question_notices: OrderedDict[int, None] = OrderedDict()  # plain question notices (replies never sent)
+        self._disabled_notice_at: dict[tuple[str, str], float] = {}  # (session_id, kind) -> last disabled-hook notice
         self._executing = 0  # confirmed writes and question answers under way (status: Install waits)
         self.allow_all: dict[str, AllowAll] = {}  # session id -> grant; in memory only (a restart revokes)
         self.progress_cards: dict[str, ProgressCard] = {}  # session key -> its running turn's message
@@ -575,6 +618,7 @@ class Bridge:
         self.outbox = Outbox()
         self.new_times: deque[float] = deque()
         self.started_at = clock()
+        self.last_poll_ok_at: float | None = None
         self._alerted: dict[str, float] = {}
         self._next_housekeeping = 0.0
         self._next_title_sync = 0.0
@@ -630,6 +674,55 @@ class Bridge:
     def chat_id(self) -> int:
         assert self.cfg.chat_id is not None
         return self.cfg.chat_id
+
+    def _enabled_actions(self) -> list[str]:
+        """Currently enabled remote actions in canonical order, reading the live policy."""
+
+        source = self._remote_actions_source
+        if source is not None:
+            raw = source.current() if hasattr(source, "current") else source()
+            allowed = set(raw)
+            return [action for action in REMOTE_ACTIONS if action in allowed]
+        raw = getattr(self.cfg, "remote_actions", None)
+        if raw is None:
+            return list(distribution.REMOTE_ACTIONS)
+        allowed = set(raw)
+        return [action for action in REMOTE_ACTIONS if action in allowed]
+
+    def _action_allowed(self, action: str) -> bool:
+        """True when ``action`` is enabled in the live policy."""
+
+        if action not in REMOTE_ACTIONS:
+            return False
+        return action in self._enabled_actions()
+
+    def _enable_action_command(self, action: str) -> str:
+        """Runnable CLI command that adds ``action`` while keeping currently enabled actions."""
+
+        enabled = set(self._enabled_actions())
+        if action in REMOTE_ACTIONS:
+            enabled.add(action)
+        ordered = [item for item in REMOTE_ACTIONS if item in enabled]
+        csv = ",".join(ordered)
+        return f'.\\.venv\\Scripts\\python.exe -m agent_telegram config set remote_actions "{csv}"'
+
+    def _action_disabled_notice(self, action: str) -> str:
+        return tr(
+            '{action} is turned off on {machine}; enable it locally: {command}',
+            action=action,
+            machine=self.machine,
+            command=self._enable_action_command(action),
+        )
+
+    def _audit_disabled(self, action: str, **fields: Any) -> None:
+        """Record a remote_action_disabled refusal without any message or tool content."""
+
+        self.log.audit("remote_action_disabled", action=action, **fields)
+
+    def _disabled_pending_note(self, pending: Pending, action: str) -> str:
+        self._audit_disabled(action, key=pending.key or None, phase="execute",
+                             pending_action=pending.action, user_id=pending.user_id)
+        return tr('💻 {reason} — handle on the PC.', reason=render.esc(self._action_disabled_notice(action)))
 
     def _later(self, label: str, action: Callable[[], Any]) -> None:
         """Telegram I/O off the calling thread (poll thread, hook threads)."""
@@ -736,7 +829,8 @@ class Bridge:
             if proxy == self.proxy:
                 return
             old, self.api, self.proxy = self.api, self.api_factory(proxy), proxy
-        self.log.line(tr('Telegram connection changed to {v0}', v0=(tr('via proxy ') + proxy) if proxy else tr('direct')))
+        self.log.line(tr('Telegram connection changed to {v0}',
+                         v0=(tr('via proxy ') + public_url(proxy)) if proxy else tr('direct')))
         try:
             old.close()
         except Exception:  # noqa: BLE001
@@ -777,6 +871,8 @@ class Bridge:
                 "bot": self.me.get("username"),
                 "locked": self.state.locked,
                 "started_at": self.started_at,
+                "python_dir": str(Path(sys.executable).parent),
+                "last_poll_ok_at": self.last_poll_ok_at,
                 # Claude question cards wait in permissions too; they count as questions only.
                 "pending_permissions": sum(1 for wait in self.permissions.values()
                                            if wait.tool not in progress.INTERACTIVE_TOOLS),
@@ -789,7 +885,8 @@ class Bridge:
                 "outbox": len(self.outbox),
                 "outbox_dropped": self.outbox.dropped,
                 "stop_flags": len(self.stop_flags),
-                "proxy": self.proxy or "",
+                "proxy": public_url(self.proxy),
+                "remote_actions": self._enabled_actions(),
             }
         status["headless_runs"] = sum(1 for run in runs if headless.run_alive(run))
         remote = getattr(self.codex, "remote", None)
@@ -825,6 +922,8 @@ class Bridge:
         try:
             updates = self.api.get_updates(self.state.update_offset or None, timeout_s=timeout_s,
                                            allowed_updates=ALLOWED_UPDATES)
+            with self.lock:
+                self.last_poll_ok_at = self.clock()
             self.log.recovered("getUpdates", tr('Telegram message reception recovered'))
         except Conflict:
             return self._on_conflict()
@@ -958,13 +1057,25 @@ class Bridge:
             self._alert("members", tr('🚨 <b>[{{m}}]</b> The group has {v0} members, exceeding the expected {v1}; writes are locked and pushes show titles only. Check the members, then send /unlock@this_bot when safe.', v0=count, v1=expected))
 
     def _lock_writes(self, reason: str) -> None:
-        if not self.state.locked or self.state.locked_reason == OWNER_LOCK:
-            self.state.set_locked(True, reason)
+        with self.lock:
+            self._drop_pending()
+            changed = (not self.state.locked or self.state.locked_reason == OWNER_LOCK) and self._save_write_lock(reason)
+        if changed:
             self.log.line(tr('Writes locked: {v0}', v0=reason), "WARNING")
         self._revoke_allow_all(None, "security lock")
         self._settle_open_cards(reason)
         with self.lock:
             self.progress_cards.clear()  # what waited for an edit is not sent any more
+
+    def _save_write_lock(self, reason: str) -> bool:
+        # set_locked updates memory before saving. Keep enforcing that lock if the disk write fails.
+        try:
+            self.state.set_locked(True, reason)
+        except Exception as exc:
+            self.log.line(tr('Could not save the write lock ({kind}). Writes are locked in this bridge.',
+                             kind=type(exc).__name__), "WARNING")
+            return False
+        return True
 
     def _content_blocked(self) -> bool:
         """Locked for a security reason (not the owner's /lock): push titles only, refuse reads."""
@@ -1010,6 +1121,13 @@ class Bridge:
             name, target_bot, args = command
             if target_bot and target_bot.lower() != str(self.me.get("username") or "").lower():
                 return
+            machine_picker = name in ("new", "unlock") and self._thread_of(message) is None
+            if name in SESSION_WRITE_COMMANDS and (ours or target_bot or machine_picker):
+                if message.get("forward_origin") or message.get("external_reply") or message.get("quote"):
+                    self._reply(message, tr('Forwarded or quoted messages are not accepted. Type the text you want to send directly.'))
+                    return
+                if not self._fresh(message):
+                    return
             self._command(name, args, message, key, ours or bool(target_bot))
             return
         wizard = self._wizard_for_reply(message)
@@ -1024,6 +1142,23 @@ class Bridge:
             # Meant as an answer: sending it to the session as a new message would surprise.
             self._reply(message, tr('This question card is closed; your reply was not sent. To send to the session, type directly in its topic (do not reply to the card).'),
                         silent=True)
+            return
+        if self._replies_to_question_notice(message):
+            if not self._action_allowed("answer"):
+                self._audit_disabled("answer", key=key, phase="execute", source="question_notice_reply",
+                                     user_id=(message.get("from") or {}).get("id"))
+                self._reply(
+                    message,
+                    tr('This question must be answered on the PC; your reply was not sent. {reason}',
+                       reason=render.esc(self._action_disabled_notice("answer"))),
+                    silent=True,
+                )
+            else:
+                self._reply(
+                    message,
+                    tr('This question notice cannot receive replies; your reply was not sent. Answer on the PC.'),
+                    silent=True,
+                )
             return
         if not ours or key is None:
             return
@@ -1061,12 +1196,23 @@ class Bridge:
                        args_len=len(args))
         if not ours and name not in BROADCAST_COMMANDS:
             if name in ("new", "unlock") and self._thread_of(message) is None:
+                if name == "new" and not self._action_allowed("new"):
+                    self._audit_disabled("new", phase="create", source="general_new",
+                                         user_id=(message.get("from") or {}).get("id"))
+                    self._reply(
+                        message,
+                        tr('[{machine}] new is turned off; enable: {command}',
+                           machine=render.esc(self.machine),
+                           command=render.esc(self._enable_action_command("new"))),
+                        silent=True,
+                    )
+                    return
                 verb = tr('New session') if name == "new" else tr('Unlock')
                 self._reply(message, f"👉 <b>[{render.esc(self.machine)}]</b>",
                             buttons=[[(tr('{v1} on {v0}', v0=self.machine, v1=verb), f"mach:{name}")]], silent=True)
             return
         if name in ("help", "start"):
-            self._reply(message, _help(), silent=True)
+            self._reply(message, _help(self._enabled_actions()), silent=True)
         elif name == "list":
             self._cmd_list(message, args)
         elif name == "status":
@@ -1074,13 +1220,16 @@ class Bridge:
         elif name == "lang":
             self._cmd_lang(message, args)
         elif name == "lock":
-            self.state.set_locked(True, OWNER_LOCK)
+            with self.lock:
+                self._drop_pending()
+                if not self.state.locked:
+                    self._save_write_lock(OWNER_LOCK)
             revoked = self._revoke_allow_all(None, "lock")
             self._settle_open_cards("/lock")
             note = tr(', and revoked allow-all in {v0} sessions', v0=revoked) if revoked else ""
             self._reply(message, tr('🔒 <b>[{v0}]</b> Writes locked{v1}.', v0=render.esc(self.machine), v1=note), silent=True)
         elif name == "unlock":
-            self._confirm_card(message, action="unlock", key="", text="", thread_id=self._thread_of(message))
+            self._request_unlock(message)
         elif name == "new":
             self._wizard_start(message, args)
         elif name in SESSION_COMMANDS:
@@ -1121,19 +1270,22 @@ class Bridge:
         try:
             with self.lock:
                 path = config_path()
-                try:
-                    saved = json.loads(path.read_text(encoding="utf-8"))
-                except FileNotFoundError:
-                    saved = {}
-                if not isinstance(saved, dict):
-                    raise ValueError("config.json must contain an object")
+                saved = _parse_config(path.read_bytes())
+                if saved is None:
+                    raise ValueError
+                # Allow future/private keys, but don't rewrite a config with invalid known values.
+                probe = Config()
+                probe._apply({key: value for key, value in saved.items()
+                              if key in Config.__dataclass_fields__ and key != "warnings"})
+                if probe.warnings:
+                    raise ValueError
                 # Re-read the disk copy; never write stale binding/tunables from self.cfg.
                 saved["language"] = language
                 atomic_write_json(path, saved)
                 self.cfg.language = language
                 set_language(language)
-        except (OSError, ValueError) as exc:
-            self.log.line(tr('Failed to save the language: {error}', error=exc), "WARNING")
+        except (OSError, ValueError):
+            self.log.line(tr('Could not change the language. Check that config.json exists and is valid.'), "WARNING")
             self._reply(message, tr('Could not save the language. Check the bridge log.'), silent=True)
             return
         self.log.audit("language_changed", user_id=(message.get("from") or {}).get("id"),
@@ -1142,10 +1294,19 @@ class Bridge:
         self._reply(message, tr('<b>[{machine}]</b> Language changed to {language}.',
                                 machine=render.esc(self.machine), language=language), silent=True)
 
-    def _sessions(self, limit: int) -> list[SessionView]:
+    def _sessions(self, limit: int, *, agents: set[str] | None = None) -> list[SessionView]:
         views: list[SessionView] = []
-        for source in (self.codex, self.claude, self.antigravity, self.pi, self.dsh):
+        source_pairs = (
+            ("codex", self.codex),
+            ("claude", self.claude),
+            ("antigravity", self.antigravity),
+            ("pi", self.pi),
+            ("dsh", self.dsh),
+        )
+        for agent_name, source in source_pairs:
             if source is None:
+                continue
+            if agents is not None and agent_name not in agents:
                 continue
             try:
                 views.extend(source.sessions(limit))
@@ -1209,9 +1370,11 @@ class Bridge:
         lock = tr('🔓 Available')
         if status["locked"]:
             lock = tr('🔒 Locked ({v0})', v0=render.esc(self.redact(self.state.locked_reason)))
+        actions_text = ", ".join(status["remote_actions"]) if status["remote_actions"] else tr('none')
         lines = [
             tr('<b>[{v0}] Status</b>', v0=render.esc(self.machine)),
             tr('Writes: {v0}', v0=lock),
+            tr('Remote actions: {v0}', v0=render.esc(actions_text)),
             tr('Codex Desktop: {status}', status=codex_running),
         ]
         remote = status.get("codex_remote")
@@ -1237,7 +1400,7 @@ class Bridge:
                     line += tr('; latest error: {v0}', v0=self.redact(str(info['last_error']))[:200])
             except Exception as exc:  # noqa: BLE001 - status must not hide the bridge state
                 line = tr('Antigravity: failed to read status: {v0}', v0=self.redact(str(exc))[:200])
-            lines.insert(3, line)
+            lines.insert(4, line)
         for label, src in (("DSH", self.dsh), ("Pi", self.pi)):
             if src is not None:
                 try:
@@ -1247,7 +1410,7 @@ class Bridge:
                         line += tr('; latest error: {v0}', v0=self.redact(str(info['last_error']))[:200])
                 except Exception as exc:  # noqa: BLE001 - status must not hide the bridge state
                     line = tr('{v0}: failed to read status: {v1}', v0=label, v1=self.redact(str(exc))[:200])
-                lines.insert(4, line)
+                lines.insert(5, line)
         if self._quota_shown():
             lines += self._quota_lines() or [tr('📊 Quota: no data yet (available after a Codex turn or a Claude Desktop quota record)')]
         self._reply(message, "\n".join(lines), silent=True)
@@ -1348,6 +1511,10 @@ class Bridge:
                     or any(item.key == key for item in self.deliveries))
 
     def _request_send(self, message: dict[str, Any], key: str, text: str) -> None:
+        epoch = self._confirmation_epoch()
+        if epoch is None:
+            self._reply(message, tr('🔒 Writes are locked. Send /unlock@this_bot to unlock.'))
+            return
         agent, session_id = split_key(key)
         if agent in READONLY_AGENTS:
             label = render.agent_label(agent)
@@ -1356,8 +1523,9 @@ class Bridge:
         if self._source(agent) is None:
             self._reply(message, tr('Unknown session.'), silent=True)
             return
-        if self.state.locked:
-            self._reply(message, tr('🔒 Writes are locked. Send /unlock@this_bot to unlock.'))
+        if not self._action_allowed("send"):
+            self._audit_disabled("send", key=key, phase="create", user_id=(message.get("from") or {}).get("id"))
+            self._reply(message, render.esc(self._action_disabled_notice("send")), silent=True)
             return
         if not self._fresh(message):
             self._reply(message, tr('⌛ This message is too old (sent while the bridge was offline). Send it again.'))
@@ -1407,7 +1575,7 @@ class Bridge:
             return
         if self._open_question(key, blocking_only=True) is not None:
             note = (tr('This session is waiting for your answer: tap the question card’s buttons or reply to that card. This message will be handled after the question is answered.') + (note and "\n" + note))
-        pending = self._confirm_card(message, action="send", key=key, text=text, title=title, note=note,
+        pending = self._confirm_card(message, epoch=epoch, action="send", key=key, text=text, title=title, note=note,
                                      thread_id=self._thread_of(message), extra=extra, busy=bool(extra.get("busy")))
         if pending is not None:
             self.log.audit("send_requested", key=key, text_sha=text_digest(text), text_len=len(text))
@@ -1418,6 +1586,10 @@ class Bridge:
         return run if run is not None and headless.run_alive(run) else None
 
     def _request_stop(self, message: dict[str, Any], key: str) -> None:
+        epoch = self._confirmation_epoch()
+        if epoch is None:
+            self._reply(message, tr('🔒 Writes are locked. Send /unlock@this_bot to unlock.'))
+            return
         agent, session_id = split_key(key)
         if agent in READONLY_AGENTS:
             label = render.agent_label(agent)
@@ -1426,17 +1598,18 @@ class Bridge:
         if self._source(agent) is None:
             self._reply(message, tr('Unknown session.'), silent=True)
             return
+        if not self._action_allowed("stop"):
+            self._audit_disabled("stop", key=key, phase="create", user_id=(message.get("from") or {}).get("id"))
+            self._reply(message, render.esc(self._action_disabled_notice("stop")), silent=True)
+            return
         if agent == CODEX:
             self._reply(message, tr('Codex Desktop does not support remote interruption. Click Stop on the PC.'), silent=True)
-            return
-        if self.state.locked:
-            self._reply(message, tr('🔒 Writes are locked. Send /unlock@this_bot to unlock.'))
             return
         view = self._view(key)
         if self._owned_run(session_id) is None and (view is None or view.state != "running"):
             self._reply(message, tr('The session is not running; no interruption is needed.'), silent=True)
             return
-        self._confirm_card(message, action="stop", key=key, text="", title=view.title if view else session_id[:8],
+        self._confirm_card(message, epoch=epoch, action="stop", key=key, text="", title=view.title if view else session_id[:8],
                            thread_id=self._thread_of(message))
 
     def _headless_problem(self) -> str:
@@ -1460,7 +1633,17 @@ class Bridge:
             self._auth_cache = (now, problem)
         return problem
 
-    def _confirm_card(self, message: dict[str, Any], *, action: str, key: str, text: str, title: str = "",
+    def _confirmation_epoch(self) -> int | None:
+        with self.lock:
+            return None if self.state.locked else self._lock_epoch
+
+    def _request_unlock(self, message: dict[str, Any]) -> None:
+        # An unlock confirmation is allowed while locked, but still belongs to this epoch.
+        with self.lock:
+            epoch = self._lock_epoch
+        self._confirm_card(message, epoch=epoch, action="unlock", key="", text="", thread_id=self._thread_of(message))
+
+    def _confirm_card(self, message: dict[str, Any], *, epoch: int, action: str, key: str, text: str, title: str = "",
                       note: str = "", thread_id: int | None, extra: dict[str, Any] | None = None,
                       busy: bool = False) -> Pending | None:
         user_id = int((message.get("from") or {}).get("id") or 0)
@@ -1479,8 +1662,11 @@ class Bridge:
         else:
             label = {"send": tr('✅ Send'), "stop": tr('⏹ Interrupt'), "new": tr('✅ Create'), "unlock": tr('🔓 Unlock')}.get(action, tr('✅ Confirm'))
             buttons = [[(label, f"ok:{nonce}"), (tr('✖ Cancel'), f"no:{nonce}")]]
-        pending = Pending(nonce, action, key, user_id, self.clock(), text=text, thread_id=thread_id, extra=extra or {})
+        pending = Pending(nonce, action, key, user_id, self.clock(), text=text, thread_id=thread_id,
+                          extra=extra or {}, lock_epoch=epoch)
         with self.lock:
+            if epoch != self._lock_epoch or (self.state.locked and action != "unlock"):
+                return None
             self._expire_pending()
             self.pending[nonce] = pending  # before sending: a quick tap must find it
         try:
@@ -1491,7 +1677,10 @@ class Bridge:
                 self.pending.pop(nonce, None)
             self.log.line(tr('Failed to send confirmation card: {v0}', v0=exc), "WARNING")
             return None
-        pending.message_id = sent.get("message_id")
+        with self.lock:
+            pending.message_id = sent.get("message_id")
+            if pending.lock_epoch != self._lock_epoch:
+                self._edit_later(pending.message_id, tr('🔒 Writes locked; nothing executed.'))
         return pending
 
     def _expire_pending(self) -> None:
@@ -1500,6 +1689,14 @@ class Bridge:
             if now - item.created > CONFIRM_TTL_S:
                 del self.pending[nonce]
                 self._edit_later(item.message_id, tr('⌛ Confirmation expired; nothing executed.'))
+
+    def _drop_pending(self) -> None:
+        """Invalidate confirmation nonces under self.lock before scheduling any edits."""
+        self._lock_epoch += 1
+        cards = list(self.pending.values())
+        self.pending.clear()
+        for card in cards:
+            self._edit_later(card.message_id, tr('🔒 Writes locked; nothing executed.'))
 
     # --- callbacks ---
 
@@ -1514,7 +1711,8 @@ class Bridge:
                 self._intruder(sender, tr('tapped a button'))
             return
         action, _, argument = data.partition(":")
-        self.log.audit("callback", action=action, user_id=sender.get("id"))
+        self.log.audit("callback", action=action if action in _VALID_CALLBACK_ACTIONS else "invalid",
+                       user_id=sender.get("id"))
         if action in ("ok", "now", "no"):
             self._answer(query, self._on_confirm(argument, action, message, sender))
         elif action == "lang":
@@ -1552,15 +1750,39 @@ class Bridge:
             self._answer(query)
             self._open_topic(argument, message)
         elif action == "mach":
-            self._answer(query)
             fake = self._as_message(message, sender)
             if argument == "new":
+                if not self._action_allowed("new"):
+                    self._audit_disabled("new", phase="execute", source="mach_new", user_id=sender.get("id"))
+                    notice = self._action_disabled_notice("new")
+                    self._answer(query, notice)
+                    self._edit(message.get("message_id"), tr('💻 {reason} — handle on the PC.', reason=render.esc(notice)))
+                    return
+                self._answer(query)
                 self._wizard_start(fake, "")
             elif argument == "unlock":
-                self._confirm_card(fake, action="unlock", key="", text="", thread_id=self._thread_of(message))
+                with self.lock:
+                    epoch = self._lock_epoch
+                self._answer(query)
+                self._confirm_card(fake, epoch=epoch, action="unlock", key="", text="", thread_id=self._thread_of(message))
+            else:
+                self._answer(query)
         elif action == "nw":
-            self._answer(query)
             wid, _, index = argument.partition(":")
+            if not self._action_allowed("new"):
+                matched = False
+                with self.lock:
+                    wizard = self.wizards.get(wid)
+                    if wizard is not None and wizard.user_id == sender.get("id"):
+                        self.wizards.pop(wid, None)
+                        matched = True
+                self._audit_disabled("new", phase="execute", source="wizard_choice", user_id=sender.get("id"))
+                notice = self._action_disabled_notice("new")
+                self._answer(query, notice)
+                if matched:
+                    self._edit(message.get("message_id"), tr('💻 {reason} — handle on the PC.', reason=render.esc(notice)))
+                return
+            self._answer(query)
             self._wizard_choice(wid, index, sender, message)
         else:
             self._answer(query, tr('Button expired'))
@@ -1609,6 +1831,13 @@ class Bridge:
         if self.state.locked and pending.action != "unlock":
             self._edit(card, tr('🔒 Writes locked; nothing executed.'))
             return ""
+        remote_action = _PENDING_REMOTE_ACTION.get(pending.action)
+        if remote_action and not self._action_allowed(remote_action):
+            self._audit_disabled(remote_action, key=pending.key or None, phase="execute",
+                                 pending_action=pending.action, user_id=sender.get("id"))
+            notice = self._action_disabled_notice(remote_action)
+            self._edit(card, tr('💻 {reason} — handle on the PC.', reason=render.esc(notice)))
+            return notice
         self._edit(card, tr('⏳ Processing…'))
         self.log.audit("confirmed", key=pending.key, action=pending.action, choice=choice,
                        text_sha=text_digest(pending.text) if pending.text else None)
@@ -1649,8 +1878,20 @@ class Bridge:
             self._edit(pending.message_id, tr('❌ Failed: {v0}', v0=render.esc(self.redact(str(exc)))[:800]))
 
     def _execute(self, pending: Pending, choice: str) -> None:
+        with self.lock:
+            invalidated = pending.lock_epoch != self._lock_epoch
+        if invalidated:
+            self._edit(pending.message_id, tr('🔒 Writes locked; nothing executed.'))
+            return
         if pending.action == "unlock":
             self._execute_unlock(pending)
+            return
+        if self.state.locked:
+            self._edit(pending.message_id, tr('🔒 Writes locked; nothing executed.'))
+            return
+        remote_action = _PENDING_REMOTE_ACTION.get(pending.action)
+        if remote_action and not self._action_allowed(remote_action):
+            self._edit(pending.message_id, self._disabled_pending_note(pending, remote_action))
             return
         if pending.action == "new":
             self._execute_new(pending)
@@ -1674,13 +1915,16 @@ class Bridge:
         queued = bool(pending.extra.get("busy")) and choice != "now"
         if agent == CODEX:
             job_id = self.codex.submit_send(session_id, pending.text, nonce=marker,
-                                            if_busy="send" if choice == "now" else "wait")
+                                            if_busy="send" if choice == "now" else "wait",
+                                            remote_action="send")
             self._track(Delivery("codex_job", pending.key, self.clock(), pending.message_id, pending.thread_id,
                                  marker=marker, job_id=job_id, text=pending.text, queued=queued))
             self._edit(pending.message_id, tr('📥 Queued: the bridge will send to Codex after this turn ends…') if queued else
                        tr('↪️ Submitted to Codex, inserting into the running turn…') if choice == "now" else tr('📨 Submitted to Codex, awaiting delivery…'))
         elif pending.extra.get("mode") == "headless":
-            run = self._start_headless(session_id, pending.text, resume=True, cwd=None)
+            run = self._start_headless(session_id, pending, resume=True, cwd=None)
+            if run is None:
+                return
             self._track(Delivery("headless", pending.key, self.clock(), pending.message_id, pending.thread_id,
                                  run=run, text=pending.text))
             self._edit(pending.message_id, tr('🚀 Continued this session in the background with claude -p --resume…'))
@@ -1703,11 +1947,16 @@ class Bridge:
         try:
             count = self.api.member_count(self.chat_id)
         except TelegramError:
-            count = None
-        if count is not None and count > self._expected_members():
+            self._edit(pending.message_id, tr('🔒 Could not check the group member count. Try unlocking again later.'))
+            return
+        if count > self._expected_members():
             self._edit(pending.message_id, tr('🔒 The group still has {v0} members (expected {v1}); remove the extra members before unlocking.', v0=count, v1=self._expected_members()))
             return
-        self.state.set_locked(False, "owner /unlock")
+        with self.lock:
+            if pending.lock_epoch != self._lock_epoch:
+                self._edit_later(pending.message_id, tr('🔒 Writes locked; nothing executed.'))
+                return
+            self.state.set_locked(False, "owner /unlock")
         self._edit(pending.message_id, tr('🔓 <b>[{v0}]</b> Writes unlocked.', v0=render.esc(self.machine)))
 
     def _execute_stop(self, pending: Pending, session_id: str) -> None:
@@ -1742,6 +1991,10 @@ class Bridge:
     # --- /new ---
 
     def _wizard_start(self, message: dict[str, Any], args: str) -> None:
+        if not self._action_allowed("new"):
+            self._audit_disabled("new", phase="create", user_id=(message.get("from") or {}).get("id"))
+            self._reply(message, render.esc(self._action_disabled_notice("new")), silent=True)
+            return
         if self.state.locked:
             self._reply(message, tr('🔒 Writes are locked. Send /unlock@this_bot to unlock.'))
             return
@@ -1769,6 +2022,13 @@ class Bridge:
             wizard = self.wizards.get(wid)
         if wizard is None or wizard.user_id != sender.get("id") or not index.isdigit() or int(index) >= len(wizard.options):
             self._edit(message.get("message_id"), tr('This wizard expired. Send /new again.'))
+            return
+        if not self._action_allowed("new"):
+            with self.lock:
+                self.wizards.pop(wid, None)
+            self._audit_disabled("new", phase="execute", source="wizard_choice", user_id=sender.get("id"))
+            notice = self._action_disabled_notice("new")
+            self._edit(message.get("message_id"), tr('💻 {reason} — handle on the PC.', reason=render.esc(notice)))
             return
         label, value = wizard.options[int(index)]
         self._edit(message.get("message_id"), f"🆕 <b>[{render.esc(self.machine)}]</b> {render.esc(label)}")
@@ -1863,14 +2123,20 @@ class Bridge:
             return  # another member's reply must not consume the owner's wizard
         with self.lock:
             self.wizards.pop(wizard.wid, None)
-        if self.state.locked:
+            epoch = self._confirmation_epoch()
+        if epoch is None:
             self._reply(message, tr('🔒 Writes are locked. Send /unlock@this_bot to unlock.'))
+            return
+        if not self._action_allowed("new"):
+            self._audit_disabled("new", phase="execute", source="wizard_prompt",
+                                 user_id=(message.get("from") or {}).get("id"))
+            self._reply(message, render.esc(self._action_disabled_notice("new")), silent=True)
             return
         if not self._fresh(message):
             self._reply(message, tr('⌛ This message is too old. Send /new again.'))
             return
         title = wizard.target_label or wizard.target or tr('New conversation')
-        self._confirm_card(message, action="new", key=session_key(wizard.agent, ""), text=text, title=title,
+        self._confirm_card(message, epoch=epoch, action="new", key=session_key(wizard.agent, ""), text=text, title=title,
                            thread_id=self._thread_of(message),
                            extra={"agent": wizard.agent, "target": wizard.target, "target_label": wizard.target_label})
 
@@ -1904,7 +2170,9 @@ class Bridge:
             self._edit(pending.message_id, tr('The directory is outside the allowed roots.'))
             return
         session_id = str(uuid.uuid4())
-        run = self._start_headless(session_id, pending.text, resume=False, cwd=target)
+        run = self._start_headless(session_id, pending, resume=False, cwd=target)
+        if run is None:
+            return
         key = session_key(CLAUDE, session_id)
         title = pending.text.strip().splitlines()[0][:40] if pending.text.strip() else session_id[:8]
         thread_id = self._topic(key, self.redact(title), CLAUDE)
@@ -1922,7 +2190,20 @@ class Bridge:
             return "default"
         return mode if mode in _REMOTE_MODES else "acceptEdits"
 
-    def _start_headless(self, session_id: str, prompt: str, *, resume: bool, cwd: str | None) -> headless.HeadlessRun:
+    def _start_headless(self, session_id: str, pending: Pending, *, resume: bool,
+                        cwd: str | None) -> headless.HeadlessRun | None:
+        remote_action = _PENDING_REMOTE_ACTION[pending.action]
+
+        def guarded_popen(argv: list[str], **options: Any) -> Popen[bytes]:
+            # Guard each creation attempt, including the retry without job breakaway.
+            # The child reads its prompt after this callback has released the bridge lock.
+            with self.lock:
+                if self.state.locked or pending.lock_epoch != self._lock_epoch:
+                    raise _HeadlessLaunchRefused(tr('🔒 Writes locked; nothing executed.'))
+                if not self._action_allowed(remote_action):
+                    raise _HeadlessLaunchRefused(self._disabled_pending_note(pending, remote_action))
+                return Popen(argv, **options)
+
         with self.lock:
             previous = self.runs.get(session_id)
             if session_id in self._starting or (previous is not None and headless.run_alive(previous)):
@@ -1949,11 +2230,15 @@ class Bridge:
                 raise RuntimeError(tr('The session’s working directory was not found; cannot run in the background.'))
             log_dir = tg_dir() / "headless"
             log_dir.mkdir(parents=True, exist_ok=True)
-            run = headless.start_run(exe=exe, cwd=Path(cwd), prompt=prompt, session_id=session_id, resume=resume,
-                                     permission_mode=mode, log_path=log_dir / f"{session_id}.log")
+            run = headless.start_run(exe=exe, cwd=Path(cwd), prompt=pending.text, session_id=session_id,
+                                     resume=resume, permission_mode=mode, log_path=log_dir / f"{session_id}.log",
+                                     popen=guarded_popen)
             with self.lock:
                 self.runs[session_id] = run
                 self._save_runs()
+        except _HeadlessLaunchRefused as refusal:
+            self._edit_later(pending.message_id, str(refusal))
+            return None
         finally:
             with self.lock:
                 self._starting.discard(session_id)
@@ -2019,11 +2304,17 @@ class Bridge:
         if tool_name in progress.INTERACTIVE_TOOLS:
             # Claude Code ignores a plain "allow" for these; the answers travel in updatedInput.
             return self._claude_question(payload, tool_name, tool_input, gone=gone, hook_timeout_s=hook_timeout_s)
+        if not self._action_allowed("approve"):
+            self.log.audit("card_skipped", session_id=session_id, tool=tool_name, reason="remote_action_disabled")
+            self._audit_disabled("approve", session_id=session_id, tool=tool_name, phase="create")
+            self._queue_disabled_claude_notice(session_id, payload, reason="permission prompt")
+            return {}
         canonical = json.dumps(tool_input, ensure_ascii=False, sort_keys=True, default=str)
         key = session_key(CLAUDE, session_id)
         if self._auto_allow(session_id):
             self.log.audit("permission_auto_allowed", session_id=session_id, tool=tool_name,
                            input_sha=text_digest(canonical), agent_id=payload.get("agent_id"))
+            self._local_consent_notice(payload, tool_name, tool_input)
             return self._permission_output("allow", "")
         subagent = bool(payload.get("agent_id"))
         entry = self._registry_entry(session_id)
@@ -2055,7 +2346,8 @@ class Bridge:
         wait = PermissionWait(secrets.token_urlsafe(9), session_id, text_digest(canonical), now + wait_s, owned,
                               tuple(self.cfg.allowed_user_ids), html=html, full="" if excluded else light(full),
                               needs_view=(truncated or changed) and not excluded, key=key,
-                              title=self.redact(title), tool=tool_name, subagent=subagent, dialog=dialog, arrived=now)
+                              title=self.redact(title), tool=tool_name, subagent=subagent, dialog=dialog, arrived=now,
+                              cwd=cwd)
         if changed:
             wait.html = html = html + tr('\n<i>⚠️ Parts of the input are hidden. View the full text before approving.</i>')
         with self.lock:
@@ -2070,21 +2362,64 @@ class Bridge:
                 self.permissions.pop(wait.nonce, None)
             self._audit_card_failure(wait)
         decision = wait.decision
-        outcome = _permission_outcomes().get(decision, _permission_outcomes()["local"])
-        self._edit_later(wait.message_id, wait.html + f"\n\n<b>{render.esc(outcome)}</b>")
+        outcome = (_permission_outcomes()["answered"] if wait.why == "remote_action_disabled"
+                   else _permission_outcomes().get(decision, _permission_outcomes()["local"]))
+        if not wait.closed_inline:
+            self._edit_later(wait.message_id, wait.html + f"\n\n<b>{render.esc(outcome)}</b>")
         self._remember_card(wait.message_id, False)
         self.log.audit("permission_decided", session_id=session_id, tool=tool_name, decision=decision, why=wait.why)
         if decision in ("allow", "allow_all"):
+            self._local_consent_notice(payload, tool_name, tool_input)
             return self._permission_output("allow", "")
         if decision == "deny":
             message = "无法联系 Telegram 审批" if wait.card_permanent_failure else "主人在 Telegram 上拒绝了这个操作。"  # i18n: data - model protocol text; preserve verbatim
             return self._permission_output("deny", message)
         return {}
 
+    def _queue_disabled_claude_notice(self, session_id: str, payload: dict[str, Any], *, reason: str,
+                                      dedupe_kind: str | None = None) -> None:
+        """Queue the existing plain waiting alert on the send thread when approve/answer is turned off."""
+
+        view = self.claude.view(session_id) if self.claude is not None else None
+        title = view.title if view else session_id[:8]
+        cwd = str(payload.get("cwd") or (view.cwd if view else ""))
+        event = AttentionEvent(CLAUDE, session_id, title, cwd, reason, loud=False)
+        kind = dedupe_kind or ("question" if "input needed" in reason.lower() else "permission")
+        with self.lock:
+            self._disabled_notice_at[(session_id, kind)] = self.clock()
+        self._later(f"attention {event.key}", lambda: self._push_attention(event, _from_disabled_hook=True))
+
+    @staticmethod
+    def _claude_wait_action(wait: PermissionWait, card: QuestionCard | None = None) -> str:
+        return "answer" if (card is not None or wait.tool in progress.INTERACTIVE_TOOLS) else "approve"
+
+    def _revoke_claude_wait(self, wait: PermissionWait, card: QuestionCard | None, *, action: str, source: str) -> None:
+        """Settle a Claude wait locally when its action is revoked, closing any published card and queuing one reminder."""
+
+        with self.lock:
+            settled = self._settle(wait, "local", why="remote_action_disabled")
+            if not settled:
+                return
+            self.permissions.pop(wait.nonce, None)
+            if card is not None:
+                self.questions.pop(card.nonce, None)
+            card_msg_id = card.message_id if card is not None else None
+        self._audit_disabled(action, session_id=wait.session_id, key=wait.key or None,
+                             tool=wait.tool, phase="execute", source=source)
+        if card is not None and card_msg_id:
+            self._later("question close", lambda: self._finish_card(card, tr('💻 Handled on the PC'), sent=False))
+        reason = "input needed" if action == "answer" else "permission prompt"
+        dedupe_kind = "permission" if (action == "approve" or wait.tool == progress.PLAN_TOOL) else "question"
+        self._queue_disabled_claude_notice(wait.session_id, {"cwd": wait.cwd}, reason=reason, dedupe_kind=dedupe_kind)
+
     def _send_claude_card(self, wait: PermissionWait, card: QuestionCard | None = None) -> bool:
         """Try a hook's card once, outside Bridge.lock; False means immediate local/owned fallback."""
 
         if wait.event.is_set():
+            return True
+        action = self._claude_wait_action(wait, card)
+        if not self._action_allowed(action):
+            self._revoke_claude_wait(wait, card, action=action, source="send_card")
             return True
         silent = self.presence.at_pc() and not wait.owned
         wait.reminded = not silent
@@ -2092,6 +2427,9 @@ class Bridge:
         try:
             if wait.thread_id is None:
                 wait.thread_id = self._topic(wait.key, wait.title, CLAUDE)
+            if not self._action_allowed(action):
+                self._revoke_claude_wait(wait, card, action=action, source="send_card")
+                return True
             if card is None:
                 html, buttons = wait.html, self._permission_buttons(wait)
             else:
@@ -2147,6 +2485,7 @@ class Bridge:
                           card: QuestionCard | None = None) -> None:
         """Block until the request is settled (a button, the PC, the hook going away, the deadline)."""
 
+        action = self._claude_wait_action(wait, card)
         misses = 0
         while not wait.event.wait(PERMISSION_POLL_S):
             now = self.clock()
@@ -2156,6 +2495,9 @@ class Bridge:
                 self._settle(wait, "deny" if wait.owned else "restart")
             elif gone is not None and gone.is_set():
                 self._settle(wait, "gone")
+            elif not self._action_allowed(action):
+                self._revoke_claude_wait(wait, card, action=action, source="await")
+                continue
             elif not wait.owned and not wait.dialog:
                 # The registry would mislead here (another dialog of the session sets "waiting"); a
                 # person back at the PC takes over instead.
@@ -2321,6 +2663,24 @@ class Bridge:
             return tr('This request was already handled or expired')  # questions and plans are answered on their own card
         if sender.get("id") not in wait.user_ids:
             return tr('Not authorized')
+        if not self._action_allowed("approve"):
+            safe_choice = choice if choice in _VALID_PERM_CHOICES else "invalid"
+            self._audit_disabled("approve", session_id=wait.session_id, key=wait.key or None,
+                                 tool=wait.tool, choice=safe_choice, phase="execute",
+                                 source="permission_choice", user_id=sender.get("id"))
+            notice = self._action_disabled_notice("approve")
+            with self.lock:
+                settled = self._settle(wait, "local", why="remote_action_disabled")
+                msg_id = wait.message_id
+                if settled:
+                    self.permissions.pop(nonce, None)
+                    if msg_id:
+                        wait.closed_inline = True
+            if settled and msg_id:
+                outcome = _permission_outcomes()["answered"]
+                self._edit(msg_id, wait.html + f"\n\n<b>{render.esc(outcome)}</b>")
+                self._remember_card(msg_id, False)
+            return notice
         if choice == "v":
             if self._content_blocked():
                 return tr('The bridge is security-locked; content is not being sent')
@@ -2412,10 +2772,17 @@ class Bridge:
         at_pc, muted = self.presence.at_pc(), self.state.muted(event.key)
         silent = at_pc or muted
         thread_id = None
-        if event.excluded or self.state.locked:
+        if event.excluded or self.state.locked or not self._action_allowed("approve"):
+            disabled = not self._action_allowed("approve")
+            if disabled:
+                self._audit_disabled("approve", key=event.key, phase="create", kind=event.kind)
             thread_id = self._topic(event.key, title, CODEX)
-            reason = tr('directory is in content_exclude') if event.excluded else tr('writes locked')
-            self._send(tr('⚠️ <b>{v0}</b> is waiting for approval ({v1}; handle on the PC).', v0=render.esc(render.topic_name(self.machine, CODEX, title)), v1=reason), thread_id=thread_id, silent=silent, key=event.key)
+            reason = (tr('directory is in content_exclude') if event.excluded else
+                      tr('writes locked') if self.state.locked else
+                      self._action_disabled_notice("approve"))
+            self._send(tr('⚠️ <b>{v0}</b> is waiting for approval ({v1}; handle on the PC).',
+                          v0=render.esc(render.topic_name(self.machine, CODEX, title)), v1=render.esc(reason)),
+                       thread_id=thread_id, silent=silent, key=event.key)
             return
         tool_input = render.codex_approval_input(event)
         canonical = json.dumps(tool_input, ensure_ascii=False, sort_keys=True, default=str)
@@ -2436,12 +2803,20 @@ class Bridge:
         try:
             card.thread_id = thread_id = self._topic(event.key, title, CODEX)
             with self.lock:
-                # A lock that raced topic/render work must not publish a usable approval card.
+                # A lock or config change that raced topic/render work must not publish a usable approval card.
                 locked = self.state.locked
-                if not locked:
+                disabled = not self._action_allowed("approve")
+                if not locked and not disabled:
                     self.codex_approvals[card.nonce] = card
             if locked:
                 self._send(tr('⚠️ <b>{v0}</b> is waiting for approval (writes locked; handle on the PC).', v0=render.esc(render.topic_name(self.machine, CODEX, title))), thread_id=thread_id, silent=silent, key=event.key)
+                return
+            if disabled:
+                self._audit_disabled("approve", key=event.key, phase="create", kind=event.kind)
+                self._send(tr('⚠️ <b>{v0}</b> is waiting for approval ({v1}; handle on the PC).',
+                              v0=render.esc(render.topic_name(self.machine, CODEX, title)),
+                              v1=render.esc(self._action_disabled_notice("approve"))),
+                           thread_id=thread_id, silent=silent, key=event.key)
                 return
             with card.edit_lock:
                 with self.lock:
@@ -2479,6 +2854,8 @@ class Bridge:
             return tr('Button expired')
         deliver = False
         decision = ""
+        disabled_notice = ""
+        disabled_view: tuple[str, list[list[tuple[str, str]]]] | None = None
         try:
             with card.edit_lock:
                 with self.lock:
@@ -2486,21 +2863,36 @@ class Bridge:
                         return tr('This request was already handled, or the decision is being sent')
                     if card.invalidated:
                         return tr('Writes are locked; handle on the PC')
-                    if version != str(card.version):
+                    if not self._action_allowed("approve"):
+                        card.invalidated = True
+                        card.state = "closed"
+                        card.footer = tr('💻 Handled on the PC')
+                        self.codex_approvals.pop(nonce, None)
+                        disabled_view = self._codex_approval_view(card)
+                        safe_op = op if op in _VALID_CODEX_APPROVAL_OPS else "invalid"
+                        self._audit_disabled("approve", key=card.key, choice=safe_op, phase="execute",
+                                             source="codex_approval_choice", user_id=sender.get("id"))
+                        disabled_notice = self._action_disabled_notice("approve")
+                    elif version != str(card.version):
                         return tr('Button expired: use the buttons currently on the card')
-                    if self.state.locked:
+                    elif self.state.locked:
                         return tr('Writes are locked; handle on the PC')
-                    if op == "a" and card.needs_view and not card.viewed:
+                    elif op == "a" and card.needs_view and not card.viewed:
                         return tr('View the full text first')
-                    if op not in ("a", "d", "l", "v"):
+                    elif op not in ("a", "d", "l", "v"):
                         return tr('Button expired')
-                    if op in ("a", "d"):
+                    elif op in ("a", "d"):
                         card.state, card.footer = "sending", tr('⏳ Sending the approval decision to Codex…')
                         card.write_started = False
                         decision, deliver = ("accept" if op == "a" else "decline"), True
                         self._executing += 1  # reserve before any Telegram I/O
                     elif op == "l":
                         card.state = "sent"  # consume the tap before its send-thread close
+                if disabled_notice and disabled_view is not None:
+                    self._edit(card.message_id, *disabled_view)
+                    self._remember_card(card.message_id, False)
+                    self.log.audit("codex_approval_closed", key=card.key, by="remote_action_disabled")
+                    return disabled_notice
                 if op == "v":
                     note = self._send_full_text("codex-approval.md", card.full, tr('Full approval input'),
                                                 thread_id=card.thread_id)
@@ -2528,6 +2920,11 @@ class Bridge:
             # A security lock before the worker actually starts still prevents the write.
             with self.lock:
                 if self.state.locked or card.invalidated or self.codex_approvals.get(card.nonce) is not card:
+                    return
+                if not self._action_allowed("approve"):
+                    card.invalidated = True
+                    self._audit_disabled("approve", key=card.key, phase="execute", source="deliver")
+                    self._later("approval disabled", lambda: self._finish_codex_approval(card, by="pc"))
                     return
                 card.write_started = True
             self.codex.decide_approval(event.session_id, method=event.method, item_id=event.item_id,
@@ -2644,6 +3041,13 @@ class Bridge:
             if self.state.locked:
                 self.log.audit("card_skipped", session_id=session_id, tool=tool_name, reason="locked")
                 return {}
+            if not self._action_allowed("answer"):
+                self.log.audit("card_skipped", session_id=session_id, tool=tool_name, reason="remote_action_disabled")
+                self._audit_disabled("answer", session_id=session_id, tool=tool_name, phase="create")
+                dedupe_kind = "permission" if tool_name == progress.PLAN_TOOL else "question"
+                self._queue_disabled_claude_notice(session_id, payload, reason="input needed",
+                                                   dedupe_kind=dedupe_kind)
+                return {}
             kind = "plan" if tool_name == progress.PLAN_TOOL else "ask"
             questions = progress.ask_questions(tool_input) if kind == "ask" else []
             plan = ""
@@ -2676,7 +3080,7 @@ class Bridge:
             users = tuple(self.cfg.allowed_user_ids)
             canonical = json.dumps(tool_input, ensure_ascii=False, sort_keys=True, default=str)
             wait = PermissionWait(nonce, session_id, text_digest(canonical), now + wait_s, owned, users, key=key,
-                                  title=title, tool=tool_name, subagent=subagent, dialog=dialog, arrived=now)
+                                  title=title, tool=tool_name, subagent=subagent, dialog=dialog, arrived=now, cwd=cwd)
             card = QuestionCard(nonce, CLAUDE, session_id, key, kind, title, users, questions=questions,
                                 shown=self._shown_questions(questions), answers=[[] for _ in questions],
                                 typed=[False for _ in questions], tool_input=tool_input, wait=wait,
@@ -2697,7 +3101,8 @@ class Bridge:
             output = self._question_output(card, decision)
             # Only what left with the decision stays on the closed card (a plan's notes go with [Keep planning]).
             sent_back = decision == "keep_planning" or (decision == "answer" and kind == "ask")
-            outcome = self._question_outcome(card, decision)
+            outcome = (tr('💻 Handled on the PC') if wait.why == "remote_action_disabled"
+                       else self._question_outcome(card, decision))
             self._later("question close", lambda: self._finish_card(card, outcome, sent=sent_back))
             self.log.audit("question_decided", session_id=session_id, tool=tool_name, decision=decision, why=wait.why)
             return output
@@ -2755,10 +3160,12 @@ class Bridge:
             with self.lock:
                 self._question_hooks[(session_id, digest)] = (self.clock(), what)
 
-    def _card_possible(self, session_id: str) -> bool:
+    def _card_possible(self, session_id: str, *, action: str | None = None) -> bool:
         """A question card or approval card of this Claude session can still arrive (its hooks report)."""
 
         if not self.cfg.bound or self.state.locked or self.claude is None:
+            return False
+        if action is not None and not self._action_allowed(action):
             return False
         try:
             return bool(self.claude.hooked(session_id))
@@ -2775,7 +3182,7 @@ class Bridge:
 
         if not digest:
             return False
-        steps = ATTENTION_CARD_WAIT_STEPS if self._card_possible(session_id) else 0
+        steps = ATTENTION_CARD_WAIT_STEPS if self._card_possible(session_id, action="answer") else 0
         waited = 0
         while True:
             with self.lock:
@@ -2933,6 +3340,34 @@ class Bridge:
             return tr('Cleared; choose again')
         return None
 
+    def _close_disabled_question_card(self, card: QuestionCard, *, user_id: Any = None, source: str = "",
+                                      choice: str | None = None) -> str:
+        """Refuse interaction on an open question card when answer is turned off and close it as handled on PC."""
+
+        self._audit_disabled("answer", key=card.key, kind=card.kind, mode=card.mode,
+                             phase="execute", source=source or None, choice=choice, user_id=user_id)
+        notice = self._action_disabled_notice("answer")
+        with card.edit_lock:
+            with self.lock:
+                if self.questions.get(card.nonce) is not card or card.closed:
+                    return notice
+                del self.questions[card.nonce]
+                card.closed = True
+                if card.wait is not None:
+                    self._settle(card.wait, "local", why="remote_action_disabled")
+                    self.permissions.pop(card.wait.nonce, None)
+                html, _ = self._question_view(card, final=tr('💻 Handled on the PC'), sent=False)
+                message_id = card.message_id
+            if message_id:
+                self._edit(message_id, html)
+                self._remember_card(message_id, False)
+                with self.lock:
+                    self._closed_cards[message_id] = None
+                    self._closed_cards.move_to_end(message_id)
+                    while len(self._closed_cards) > CLOSED_CARDS_MAX:
+                        self._closed_cards.popitem(last=False)
+        return notice
+
     def _on_question_choice(self, nonce: str, choice: str, sender: dict[str, Any], message: dict[str, Any]) -> str:
         op, _, version = choice.partition(".")
         with self.lock:
@@ -2946,6 +3381,10 @@ class Bridge:
             return tr('Not authorized')
         if card.message_id is not None and message.get("message_id") not in (None, card.message_id):
             return tr('Button expired')
+        if not self._action_allowed("answer"):
+            return self._close_disabled_question_card(
+                card, user_id=sender.get("id"), source="question_choice", choice=_safe_question_op(op),
+            )
         if op == "v":
             return self._question_full(card)
         if op == "l":
@@ -2989,6 +3428,15 @@ class Bridge:
         "sending" and the caller delivers it. Returns the tap's note and whether to deliver.
         """
 
+        if not self._action_allowed("answer"):
+            self._audit_disabled("answer", key=card.key, kind=card.kind, mode=card.mode,
+                                 phase="execute", source="submit")
+            self.questions.pop(card.nonce, None)
+            if card.wait is not None:
+                self._settle(card.wait, "local", why="remote_action_disabled")
+                self.permissions.pop(card.wait.nonce, None)
+            self._later("question close", lambda: self._finish_card(card, tr('💻 Handled on the PC'), sent=False))
+            return self._action_disabled_notice("answer"), False
         if self.state.locked:
             return tr('Writes are locked; answer on the PC'), False
         if card.kind == "plan":
@@ -3026,6 +3474,13 @@ class Bridge:
         if card.agent != CODEX:
             self.log.line(tr('Refusing to send question answers to {v0}', v0=card.agent), "WARNING")
             return
+        if not self._action_allowed("answer"):
+            self._audit_disabled("answer", key=card.key, kind=card.kind, mode=card.mode,
+                                 phase="execute", source="deliver")
+            with self.lock:
+                self.questions.pop(card.nonce, None)
+            self._later("question close", lambda: self._finish_card(card, tr('💻 Handled on the PC'), sent=False))
+            return
         if card.mode == "async":
             self._deliver_codex_async_answer(card)
             return
@@ -3057,6 +3512,13 @@ class Bridge:
     def _deliver_codex_async_answer(self, card: QuestionCard) -> None:
         """Send a confirmed async reply, retaining its identity until the rollout records it."""
 
+        if not self._action_allowed("answer"):
+            self._audit_disabled("answer", key=card.key, kind=card.kind, mode=card.mode,
+                                 phase="execute", source="deliver_async")
+            with self.lock:
+                self.questions.pop(card.nonce, None)
+            self._later("question close", lambda: self._finish_card(card, tr('💻 Handled on the PC'), sent=False))
+            return
         answers = {int(question.id): (question.text, self._answer_value(card, index))
                    for index, question in enumerate(card.questions) if card.answers[index]}
         envelope = codex_threads.build_question_reply(card.request_id, answers)
@@ -3201,10 +3663,30 @@ class Bridge:
         with self.lock:
             return message_id is not None and message_id in self._closed_cards
 
+    def _remember_question_notice(self, message_id: int | None) -> None:
+        if not message_id:
+            return
+        with self.lock:
+            self._question_notices[message_id] = None
+            self._question_notices.move_to_end(message_id)
+            while len(self._question_notices) > CLOSED_CARDS_MAX:
+                self._question_notices.popitem(last=False)
+
+    def _replies_to_question_notice(self, message: dict[str, Any]) -> bool:
+        message_id = self._replied_card_id(message)
+        with self.lock:
+            return message_id is not None and message_id in self._question_notices
+
     def _question_typed(self, card: QuestionCard, message: dict[str, Any], text: str) -> None:
         """A reply to a question card: the typed answer of the question shown (a plan: change requests)."""
 
         if (message.get("from") or {}).get("id") not in card.user_ids:
+            return
+        if not self._action_allowed("answer"):
+            notice = self._close_disabled_question_card(
+                card, user_id=(message.get("from") or {}).get("id"), source="question_typed",
+            )
+            self._reply(message, render.esc(notice), silent=True)
             return
         if message.get("forward_origin") or message.get("external_reply"):
             self._reply(message, tr('Forwarded messages are not accepted. Reply to this card directly with your answer.'), silent=True)
@@ -3244,6 +3726,8 @@ class Bridge:
 
         with card.edit_lock:
             with self.lock:
+                if card.closed:
+                    return
                 card.closed = True
                 html, _ = self._question_view(card, final=outcome, sent=sent)
             message_id = card.message_id
@@ -3281,11 +3765,23 @@ class Bridge:
         at_pc = self.presence.at_pc()
         muted_async = event.mode == "async" and self.state.muted(key)
         silent = at_pc or muted_async
-        if event.excluded or self.state.locked or not event.questions:
+        disabled = not self._action_allowed("answer")
+        if event.excluded or self.state.locked or not event.questions or disabled:
+            if disabled:
+                self._audit_disabled("answer", key=key, phase="create", mode=event.mode)
             thread_id = self._topic(key, title, event.agent)
             reason = (tr('directory is in content_exclude') if event.excluded else
-                      tr('writes locked') if self.state.locked else tr('unrecognized question format'))
-            self._send(tr('❓ <b>{v0}</b> is waiting for your answer ({v1}; answer on the PC).', v0=render.esc(render.topic_name(self.machine, event.agent, title)), v1=reason), thread_id=thread_id, silent=silent, key=key)
+                      tr('writes locked') if self.state.locked else
+                      self._action_disabled_notice("answer") if disabled else
+                      tr('unrecognized question format'))
+            sent = self._send(
+                tr('❓ <b>{v0}</b> is waiting for your answer ({v1}; answer on the PC).',
+                   v0=render.esc(render.topic_name(self.machine, event.agent, title)),
+                   v1=render.esc(reason)),
+                thread_id=thread_id, silent=silent, key=key,
+            )
+            if disabled:
+                self._remember_question_notice(sent.get("message_id"))
             return
         card = QuestionCard(secrets.token_urlsafe(9), event.agent, event.session_id, key,
                             "codex_async" if event.mode == "async" else "codex", title,
@@ -3304,8 +3800,20 @@ class Bridge:
         try:
             card.thread_id = thread_id = self._topic(key, title, event.agent)
             with self.lock:
-                self.questions[card.nonce] = card  # before the card: a quick tap must find it
-                html, buttons = self._question_view(card)
+                disabled_now = not self._action_allowed("answer")
+                if not disabled_now:
+                    self.questions[card.nonce] = card  # before the card: a quick tap must find it
+                    html, buttons = self._question_view(card)
+            if disabled_now:
+                self._audit_disabled("answer", key=key, phase="create", mode=event.mode)
+                sent = self._send(
+                    tr('❓ <b>{v0}</b> is waiting for your answer ({v1}; answer on the PC).',
+                       v0=render.esc(render.topic_name(self.machine, event.agent, title)),
+                       v1=render.esc(self._action_disabled_notice("answer"))),
+                    thread_id=thread_id, silent=silent, key=key,
+                )
+                self._remember_question_notice(sent.get("message_id"))
+                return
             sent = self._send(html, thread_id=thread_id, buttons=buttons, silent=silent, key=key)
         except Exception as exc:  # noqa: BLE001 - permanent errors need a plain PC fallback
             with self.lock:
@@ -3415,18 +3923,23 @@ class Bridge:
         """[Implement this plan] under a Codex push: a confirmation card first, as for every write."""
 
         with self.lock:
+            epoch = self._confirmation_epoch()
             offer = self.plan_offers.get(nonce)
+        if epoch is None:
+            return tr('writes locked')
         if offer is None or self.clock() - offer.created > PLAN_OFFER_TTL_S:
             return tr('This button expired (too old, or the bridge restarted)')
         if split_key(offer.key)[0] != CODEX:
             self.log.line(tr('Refusing to implement a plan for {v0}', v0=split_key(offer.key)[0]), "WARNING")
             return tr('This conversation is view-only')
-        if self.state.locked:
-            return tr('writes locked')
+        if not self._action_allowed("send"):
+            self._audit_disabled("send", key=offer.key, phase="create", source="implement",
+                                 user_id=(message.get("from") or {}).get("id"))
+            return self._action_disabled_notice("send")
         if self._write_in_flight(offer.key):
             return tr('This session still has a pending delivery; try again later')
         pending = self._confirm_card(
-            message, action="implement", key=offer.key, text="", title=offer.title,
+            message, epoch=epoch, action="implement", key=offer.key, text="", title=offer.title,
             note=tr('Codex will switch back to default mode and start implementing this plan (as when clicking “Yes, implement this plan” in Codex Desktop).'),
             thread_id=self._thread_of(message), extra={"turn_id": offer.turn_id})
         if pending is not None:
@@ -3445,9 +3958,9 @@ class Bridge:
             self.log.audit("allow_all_expired", session_id=grant.session_id, allowed=grant.allowed)
 
     def _allow_all_for(self, session_id: str) -> AllowAll | None:
-        """The session's live grant (expired ones are dropped); None while writes are locked."""
+        """The session's live grant (expired ones are dropped); None while writes are locked or approve is off."""
 
-        if self.state.locked:
+        if self.state.locked or not self._action_allowed("approve"):
             return None
         self._prune_allow_all()
         with self.lock:
@@ -3466,6 +3979,36 @@ class Bridge:
             grant.allowed_at.append(self.clock())
             del grant.allowed_at[:-1000]
             return True
+
+    def _local_consent_notice(self, payload: dict[str, Any], tool_name: str, tool_input: dict[str, Any]) -> None:
+        """Tell Telegram that an allowed call still waits for Claude Desktop's own dialog on the PC.
+
+        Computer use's request_access asks again after the permission is allowed (which apps,
+        which access tier); that dialog is not a permission request, no hook sees it, so the
+        bridge cannot answer it and only says where to go.
+        """
+
+        if tool_name not in LOCAL_CONSENT_TOOLS:
+            return
+        session_id = str(payload.get("session_id") or "")
+        key = session_key(CLAUDE, session_id)
+        view = self.claude.view(session_id) if self.claude is not None else None
+        title = self.redact(view.title if view else session_id[:8])
+        cwd = str(payload.get("cwd") or (view.cwd if view else ""))
+        html = tr('🖥️ <b>{v0}</b>: Claude Desktop is asking on the PC for computer-use access. Telegram cannot answer that dialog; allow or deny it on the PC.', v0=render.esc(title))
+        if not self._excluded_session(key, cwd):
+            apps = tool_input.get("apps")
+            names = ", ".join(str(app) for app in apps) if isinstance(apps, list) else str(apps or "")
+            reason = str(tool_input.get("reason") or "")
+            light = self.redact_light
+            html += tr('\nApps: {v0}\nReason: {v1}', v0=render.esc(light(names) or "-"), v1=render.esc(light(reason) or "-"))
+        silent = self.presence.at_pc()
+        self.log.audit("local_consent_notice", session_id=session_id, tool=tool_name, silent=silent)
+
+        def send() -> None:
+            self._send(html, thread_id=self._topic(key, title, CLAUDE), key=key, silent=silent)
+
+        self._later("local consent notice", send)
 
     def _after_allow_all(self, wait: PermissionWait, others: list[PermissionWait], user_id: int) -> None:
         for item in others:  # other requests of the session that wait at the same time
@@ -3495,6 +4038,17 @@ class Bridge:
     def claude_pretooluse(self, payload: dict[str, Any]) -> dict[str, Any]:
         session_id = str(payload.get("session_id") or "")
         now = self.clock()
+        with self.lock:
+            if session_id not in self.stop_flags:
+                return {}
+        if not self._action_allowed("stop"):
+            with self.lock:
+                dropped = self.stop_flags.pop(session_id, None) is not None
+                self.stop_hits.pop(session_id, None)
+            if dropped:
+                self._audit_disabled("stop", session_id=session_id, key=session_key(CLAUDE, session_id),
+                                     phase="execute", source="pretooluse")
+            return {}
         with self.lock:
             since = self.stop_flags.get(session_id)
             if since is None:
@@ -3694,6 +4248,8 @@ class Bridge:
                 del self._question_hooks[key]
             for nonce in [key for key, offer in self.plan_offers.items() if now - offer.created > PLAN_OFFER_TTL_S]:
                 del self.plan_offers[nonce]
+            for notice_key in [key for key, at in self._disabled_notice_at.items() if now - at > _DISABLED_NOTICE_DEDUPE_S * 2]:
+                del self._disabled_notice_at[notice_key]
         self._prune_allow_all()
         self._flush_progress()
         self._remind_questions()
@@ -3729,7 +4285,8 @@ class Bridge:
         }
         if not candidates:
             return
-        views = {view.key: view for view in self._sessions(TOPIC_TITLE_SYNC_LIMIT)}
+        needed_agents = {split_key(key)[0] for key in candidates}
+        views = {view.key: view for view in self._sessions(TOPIC_TITLE_SYNC_LIMIT, agents=needed_agents)}
         for key, topic in candidates.items():
             view = views.get(key)
             if view is None or not view.title:
@@ -4043,7 +4600,8 @@ class Bridge:
         if event.started_at and event.completed_at:
             duration = max(0.0, event.completed_at - event.started_at)
         # A Codex plan (plan mode) can be implemented from here, as Codex Desktop offers after the turn.
-        offer = event.agent == CODEX and event.plan and not hide and not self.state.locked
+        offer = (event.agent == CODEX and event.plan and not hide and not self.state.locked
+                 and self._action_allowed("send"))
         if offer:
             labels.append(tr('Plan complete: tap [🚀 Implement this plan] or reply to this message to have Codex revise it'))
         # The plan limits left follow every push (account numbers, not the conversation's content).
@@ -4085,7 +4643,7 @@ class Bridge:
                 lines.append(render.esc(line))
         return lines
 
-    def _push_attention(self, event: AttentionEvent) -> None:
+    def _push_attention(self, event: AttentionEvent, *, _from_disabled_hook: bool = False) -> None:
         key = event.key
         if self.state.muted(key) and not event.loud:
             return
@@ -4093,7 +4651,16 @@ class Bridge:
         # and "permission prompt" for every other tool, ExitPlanMode included.
         permission = "permission" in event.reason.lower()
         question = "input needed" in event.reason.lower()
+        if not _from_disabled_hook and not event.loud and event.agent == CLAUDE and (permission or question):
+            kind = "question" if question else "permission"
+            with self.lock:
+                prev = self._disabled_notice_at.get((event.session_id, kind))
+                if prev is not None:
+                    self._disabled_notice_at.pop((event.session_id, kind), None)
+                    if self.clock() - prev <= _DISABLED_NOTICE_DEDUPE_S:
+                        return
         note = ""
+        disabled_question_notice = False
         if event.agent == CLAUDE and (permission or question):
             def matches(wait: PermissionWait) -> bool:
                 asks = wait.tool == progress.QUESTION_TOOL
@@ -4105,7 +4672,8 @@ class Bridge:
             cards: list[PermissionWait] = []
             retrying = False
             # The hook may reach the bridge a moment later, if a card can come at all.
-            steps = ATTENTION_CARD_WAIT_STEPS if self._card_possible(event.session_id) else 1
+            action_name = "answer" if question else "approve"
+            steps = ATTENTION_CARD_WAIT_STEPS if self._card_possible(event.session_id, action=action_name) else 1
             for step in range(steps):
                 with self.lock:
                     cards = [wait for wait in self.permissions.values() if covers(wait)]
@@ -4124,26 +4692,32 @@ class Bridge:
             if retrying:
                 note = tr('The card cannot be sent right now; the bridge is retrying. You can also handle it on the PC.')
             elif not permission:
-                pass  # a dialog, or a question without a card: the plain alert below
+                if not self._action_allowed("answer"):
+                    disabled_question_notice = True
+                    note = self._no_card_reason(event.cwd, action="answer")
             elif self._allow_all_for(event.session_id) is not None:
                 if not event.loud:
                     return  # the bridge allows it right away; the registry caught the moment in between
                 note = tr('Allow-all did not intercept this dialog (it did not pass through the bridge); handle it on the PC.')
             else:
-                note = self._no_card_reason(event.cwd)
+                note = self._no_card_reason(event.cwd, action="approve")
         title = self.redact(event.title) or event.session_id[:8]
         html = (tr('⚠️ <b>{v0}</b> Waiting for action: {v1}', v0=render.esc(render.topic_name(self.machine, event.agent, title)), v1=render.esc(self.redact(event.reason))))
         if note:
             html += f"\n<i>{render.esc(note)}</i>"
         thread_id = self._topic(key, title, event.agent)
         silent = not event.loud and self.presence.at_pc()
-        self._send(html, thread_id=thread_id, silent=silent, key=key)
+        sent = self._send(html, thread_id=thread_id, silent=silent, key=key)
+        if disabled_question_notice:
+            self._remember_question_notice(sent.get("message_id"))
 
-    def _no_card_reason(self, cwd: str) -> str:
-        """Why a waiting permission prompt has no approval card."""
+    def _no_card_reason(self, cwd: str, *, action: str = "approve") -> str:
+        """Why a waiting permission prompt or question has no interactive card."""
 
         if self.state.locked:
             return tr('Writes are locked; this request can only be handled on the PC.')
         if cwd and self.cfg.excluded(cwd):
             return tr('The directory is in content_exclude; this request can only be handled on the PC.')
+        if not self._action_allowed(action):
+            return self._action_disabled_notice(action)
         return (tr('This request was not sent to Telegram (e.g. hooks were not installed, the bridge restarted, or it came from a sub-agent or claude -p while you were at the PC); handle it on the PC.'))

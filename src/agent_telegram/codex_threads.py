@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sqlite3
+import threading
+from collections.abc import Iterable
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -13,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote
 
+from agent_telegram.fsutil import sqlite_change_fingerprint
 from agent_telegram.i18n import tr
 from agent_telegram.outputs import copy_file_no_clobber, file_record, is_within
 from agent_telegram.settings import codex_home
@@ -117,14 +121,56 @@ def state_db_path(home: Path | None = None) -> Path | None:
     return best[1] if best else None
 
 
+_DB_THREADS_LOCK = threading.Lock()
+_DB_THREADS_CACHE: dict[tuple[Any, ...], tuple[tuple[Any, ...], tuple[ThreadInfo, ...]]] = {}
+_DB_THREADS_CACHE_MAX = 16
+
+
 def _connect(db: Path) -> sqlite3.Connection:
     uri = "file:///" + quote(db.resolve().as_posix(), safe="/:") + "?mode=ro"
     connection = sqlite3.connect(uri, uri=True, timeout=5)
     connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA temp_store = MEMORY")
+    connection.execute("PRAGMA cache_size = -16384")
     return connection
 
 
-def _load_from_db(db: Path) -> list[ThreadInfo]:
+def _row_to_thread_info(row: sqlite3.Row) -> ThreadInfo:
+    updated = (row["updated_at_ms"] or 0) / 1000 or row["updated_at"]
+    return ThreadInfo(
+        id=str(row["id"]),
+        name=str(row["name"] or ""),
+        title=str(row["title"] or ""),
+        cwd=str(row["cwd"] or ""),
+        rollout_path=str(row["rollout_path"] or ""),
+        updated_at=_iso(updated),
+        archived=bool(row["archived"]),
+        source=str(row["source"] or ""),
+        first_user_message=str(row["first_user_message"] or ""),
+        is_pinned=bool(row["is_pinned"]),
+        thread_source=str(row["thread_source"] or ""),
+        approval_mode=str(row["approval_mode"] or ""),
+    )
+
+
+def _load_from_db(
+    db: Path,
+    *,
+    updated_after: float | None = None,
+    extra_ids: Iterable[str] = (),
+    limit: int | None = None,
+) -> list[ThreadInfo]:
+    extra = tuple(sorted({str(tid) for tid in extra_ids if tid}))
+    bucket_after = math.floor(float(updated_after) / 3600.0) * 3600.0 if updated_after is not None else None
+    lim = int(limit) if limit is not None else None
+    cache_key = (str(db.resolve()).casefold(), bucket_after, extra, lim)
+    fingerprint = sqlite_change_fingerprint(db)
+    if fingerprint is not None:
+        with _DB_THREADS_LOCK:
+            cached = _DB_THREADS_CACHE.get(cache_key)
+            if cached is not None and cached[0] == fingerprint:
+                return list(cached[1])
+
     with closing(_connect(db)) as connection:
         available = {row[1] for row in connection.execute("PRAGMA table_info(threads)")}
         if "id" not in available:
@@ -137,29 +183,66 @@ def _load_from_db(db: Path) -> list[ThreadInfo]:
                 expressions.append(f"substr({column}, 1, {_TEXT_LIMITS[column]}) AS {column}")
             else:
                 expressions.append(column)
-        order = "updated_at_ms" if "updated_at_ms" in available else "COALESCE(updated_at, 0) * 1000"
+        cols_sql = ", ".join(expressions)
+        has_ms = "updated_at_ms" in available
+        has_sec = "updated_at" in available
+        if has_ms:
+            has_null_ms = connection.execute("SELECT 1 FROM threads WHERE updated_at_ms IS NULL LIMIT 1").fetchone() is not None
+        else:
+            has_null_ms = False
+
+        params: list[Any] = []
+        where_sql = ""
+        if bucket_after is not None:
+            if has_ms and not has_null_ms:
+                where_sql = " WHERE updated_at_ms >= ?"
+                params.append(int(bucket_after * 1000))
+            elif has_ms and has_sec:
+                where_sql = " WHERE COALESCE(updated_at_ms, updated_at * 1000, 0) >= ?"
+                params.append(int(bucket_after * 1000))
+            elif has_ms:
+                where_sql = " WHERE COALESCE(updated_at_ms, 0) >= ?"
+                params.append(int(bucket_after * 1000))
+            elif has_sec:
+                where_sql = " WHERE updated_at >= ?"
+                params.append(bucket_after)
+
+        if has_ms and not has_null_ms:
+            order_sql = "updated_at_ms DESC"
+        elif has_ms:
+            order_sql = "COALESCE(updated_at_ms, 0) DESC"
+        elif has_sec:
+            order_sql = "updated_at DESC"
+        else:
+            order_sql = "id DESC"
+
+        limit_sql = ""
+        if lim is not None and bucket_after is None:
+            limit_sql = " LIMIT ?"
+            params.append(max(0, lim))
+
         rows = connection.execute(
-            f"SELECT {', '.join(expressions)} FROM threads ORDER BY COALESCE({order}, 0) DESC"
+            f"SELECT {cols_sql} FROM threads{where_sql} ORDER BY {order_sql}{limit_sql}",
+            params,
         ).fetchall()
-    threads = []
-    for row in rows:
-        updated = (row["updated_at_ms"] or 0) / 1000 or row["updated_at"]
-        threads.append(
-            ThreadInfo(
-                id=str(row["id"]),
-                name=str(row["name"] or ""),
-                title=str(row["title"] or ""),
-                cwd=str(row["cwd"] or ""),
-                rollout_path=str(row["rollout_path"] or ""),
-                updated_at=_iso(updated),
-                archived=bool(row["archived"]),
-                source=str(row["source"] or ""),
-                first_user_message=str(row["first_user_message"] or ""),
-                is_pinned=bool(row["is_pinned"]),
-                thread_source=str(row["thread_source"] or ""),
-                approval_mode=str(row["approval_mode"] or ""),
-            )
-        )
+        threads = [_row_to_thread_info(row) for row in rows]
+        if extra:
+            seen = {info.id for info in threads}
+            missing = [tid for tid in extra if tid not in seen]
+            for start in range(0, len(missing), 500):
+                batch = missing[start : start + 500]
+                placeholders = ",".join("?" for _ in batch)
+                extra_rows = connection.execute(
+                    f"SELECT {cols_sql} FROM threads WHERE id IN ({placeholders})",
+                    batch,
+                ).fetchall()
+                threads.extend(_row_to_thread_info(row) for row in extra_rows)
+
+    if fingerprint is not None:
+        with _DB_THREADS_LOCK:
+            if len(_DB_THREADS_CACHE) >= _DB_THREADS_CACHE_MAX and cache_key not in _DB_THREADS_CACHE:
+                _DB_THREADS_CACHE.pop(next(iter(_DB_THREADS_CACHE)))
+            _DB_THREADS_CACHE[cache_key] = (fingerprint, tuple(threads))
     return threads
 
 
@@ -194,15 +277,24 @@ def _load_from_session_index(home: Path) -> list[ThreadInfo]:
     return threads
 
 
-def load_threads(home: Path | None = None) -> list[ThreadInfo]:
+def load_threads(
+    home: Path | None = None,
+    *,
+    updated_after: float | None = None,
+    extra_ids: Iterable[str] = (),
+    limit: int | None = None,
+) -> list[ThreadInfo]:
     root = home or codex_home()
     db = state_db_path(root)
     if db is not None:
         try:
-            return _load_from_db(db)
+            return _load_from_db(db, updated_after=updated_after, extra_ids=extra_ids, limit=limit)
         except sqlite3.Error:
             pass
     return _load_from_session_index(root)
+
+
+load_threads._supports_window = True  # type: ignore[attr-defined]
 
 
 def search_threads(

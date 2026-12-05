@@ -995,3 +995,112 @@ def test_install_needs_an_existing_interpreter(home: Path, tmp_path: Path) -> No
     with pytest.raises(ValueError):
         hooks_install.install(claude_home=home, pythonw=Path("pythonw.exe"), port=8767, token=TOKEN)
     assert not (home / "settings.json").exists()
+
+
+def test_status_reports_moved_folder_commands_and_refresh_replaces_them(home: Path, tmp_path: Path) -> None:
+    old_py = tmp_path / "old-folder" / "Scripts" / "pythonw.exe"
+    old_py.parent.mkdir(parents=True)
+    old_py.write_bytes(b"")
+    new_py = tmp_path / "new-folder" / "Scripts" / "pythonw.exe"
+    new_py.parent.mkdir(parents=True)
+    new_py.write_bytes(b"")
+
+    assert hooks_install.install(claude_home=home, pythonw=old_py, port=8767, token=TOKEN) is True
+    old_py.unlink()
+    stale = hooks_install.status(claude_home=home)
+    assert stale["commands"] == [str(old_py)]
+    assert stale["missing_commands"] == [str(old_py)]
+    assert stale["ports"] == [8767]
+
+    assert hooks_install.install(claude_home=home, pythonw=new_py, port=8768, token=TOKEN) is True
+    refreshed = hooks_install.status(claude_home=home)
+    assert refreshed["commands"] == [str(new_py)]
+    assert refreshed["missing_commands"] == []
+    assert refreshed["ports"] == [8768]
+
+
+def test_same_path_existing_alias_and_nonexistent_normalization(tmp_path: Path) -> None:
+    import os
+
+    real_dir = tmp_path / "RealDir" / "Scripts"
+    real_dir.mkdir(parents=True)
+    real_exe = real_dir / "pythonw.exe"
+    real_exe.write_bytes(b"")
+    other_exe = real_dir / "pip.exe"
+    other_exe.write_bytes(b"")
+
+    # Different case, forward slashes, trailing separator -> same existing directory/file.
+    assert hooks_install.same_path(real_dir, str(real_dir).upper() + os.sep) is True
+    assert hooks_install.same_path(real_dir, str(real_dir).replace("\\", "/") + "/") is True
+    assert hooks_install.same_path(real_exe, str(real_exe).upper()) is True
+    assert hooks_install.same_path(real_exe, other_exe) is False
+    assert hooks_install.same_path("", real_exe) is False
+
+    # Existing-path alias via Windows junction (uses os.path.samefile).
+    if os.name == "nt":
+        import _winapi
+
+        link_dir = tmp_path / "AliasLink"
+        _winapi.CreateJunction(str(real_dir), str(link_dir))
+        assert hooks_install.same_path(real_dir, link_dir) is True
+        assert hooks_install.same_path(real_exe, link_dir / "pythonw.exe") is True
+        assert hooks_install.same_path(real_exe, link_dir / "pip.exe") is False
+
+    # Missing paths fall back to normcase/normpath text comparison.
+    missing = tmp_path / "Gone" / "Scripts" / "pythonw.exe"
+    assert hooks_install.same_path(missing, str(missing).upper()) is True
+    assert hooks_install.same_path(str(missing.parent) + os.sep, str(missing.parent).lower()) is True
+    assert hooks_install.same_path(missing, missing.with_name("pip.exe")) is False
+
+
+def test_install_include_http_none_preserves_shape_including_concurrent_http_addition(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old_py = tmp_path / "old-venv" / "Scripts" / "pythonw.exe"
+    old_py.parent.mkdir(parents=True)
+    old_py.write_bytes(b"")
+    new_py = tmp_path / "new-venv" / "Scripts" / "pythonw.exe"
+    new_py.parent.mkdir(parents=True)
+    new_py.write_bytes(b"")
+
+    # 1) Command-only snapshot stays command-only while refreshing interpreter path.
+    write_settings(home, sample_settings())
+    assert hooks_install.install(claude_home=home, pythonw=old_py, port=8766, token=TOKEN, include_http=False) is True
+    assert hooks_install.install(claude_home=home, pythonw=new_py, port=8767, token=TOKEN, include_http=None) is True
+    st_cmd = hooks_install.status(claude_home=home)
+    assert st_cmd["installed"] is True and st_cmd["http_installed"] is False
+    assert st_cmd["commands"] == [str(new_py)] and st_cmd["ports"] == []
+    assert st_cmd["foreign"] == {"Stop": 1, "PreToolUse": 2, "Notification": 1}
+
+    # 2) Concurrent writer adds HTTP hooks between first read and atomic replace: retry transform
+    # re-reads the updated snapshot and keeps the newly added HTTP hooks instead of deleting them.
+    assert hooks_install.install(claude_home=home, pythonw=old_py, port=8766, token=TOKEN, include_http=False) is True
+    real_read = hooks_install._read_bytes
+    reads = {"n": 0}
+
+    def racing_read(target: Path, *args: Any, **kwargs: Any) -> bytes | None:
+        reads["n"] += 1
+        if reads["n"] == 2:
+            with_http = hooks_install.merge(
+                {**sample_settings(), "theme": "dark"},
+                hooks_install.build_hooks(pythonw=old_py, port=8766, token=TOKEN, include_http=True),
+            )
+            write_settings(home, with_http)
+        return real_read(target, *args, **kwargs)
+
+    monkeypatch.setattr(hooks_install, "_read_bytes", racing_read)
+    assert hooks_install.install(claude_home=home, pythonw=new_py, port=8767, token=TOKEN, include_http=None) is True
+    monkeypatch.undo()
+
+    saved = json.loads((home / "settings.json").read_text(encoding="utf-8"))
+    assert saved["theme"] == "dark"
+    st_full = hooks_install.status(claude_home=home)
+    assert st_full["installed"] is True and st_full["http_installed"] is True
+    assert st_full["commands"] == [str(new_py)] and st_full["ports"] == [8767]
+
+    # 3) Plain install (default include_http=True) still writes the full set onto a command-only snapshot.
+    assert hooks_install.install(claude_home=home, pythonw=old_py, port=8766, token=TOKEN, include_http=False) is True
+    assert hooks_install.install(claude_home=home, pythonw=new_py, port=8767, token=TOKEN) is True
+    st_plain = hooks_install.status(claude_home=home)
+    assert st_plain["installed"] is True and st_plain["http_installed"] is True
+    assert st_plain["commands"] == [str(new_py)] and st_plain["ports"] == [8767]

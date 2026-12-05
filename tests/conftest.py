@@ -36,8 +36,11 @@ from agent_telegram.worker import JobContext
 def isolated_var(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> Path:
     # Children may inherit the old production var roots. No test, including the
     # web suite, may use them or a real agent home.
+    # Operator tuning set on this machine (for example AGENT_TG_DSH_MAX_ACTIVE
+    # or AGENT_TG_GEMINI_WEB_SLOTS) must not change the defaults a test
+    # checks either; a test that needs one sets it itself.
     for name in tuple(os.environ):
-        if name.startswith(("AGENT_TG_LEGACY_", "WEB_BRIDGE_")):
+        if name.startswith(("AGENT_TG_LEGACY_", "WEB_BRIDGE_", "AGENT_TG_")):
             monkeypatch.delenv(name, raising=False)
     var = tmp_path / "var"
     monkeypatch.setenv("AGENT_TG_VAR_DIR", str(var))
@@ -82,6 +85,22 @@ def isolated_var(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytes
             if getattr(module, "__name__", "").startswith("agent_telegram") and getattr(module, "logs_dir", None) is original_logs_dir:
                 monkeypatch.setattr(module, "logs_dir", lambda: log_root)
     return var
+
+
+@pytest.fixture(autouse=True)
+def isolated_profiles(isolated_var: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Keep tests isolated from the repo-tracked profiles.toml unless they explicitly opt in."""
+    missing = tmp_path / "no-profiles.toml"
+    monkeypatch.setenv("AGENT_TG_PROFILES_FILE", str(missing))
+    return missing
+
+
+@pytest.fixture(autouse=True)
+def isolated_capabilities(isolated_var: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Keep tests isolated from the repo-tracked capabilities.toml unless they explicitly opt in."""
+    missing = tmp_path / "no-capabilities.toml"
+    monkeypatch.setenv("AGENT_TG_CAPABILITIES_FILE", str(missing))
+    return missing
 
 
 @pytest.fixture

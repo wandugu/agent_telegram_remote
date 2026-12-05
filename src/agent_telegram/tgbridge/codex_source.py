@@ -23,7 +23,7 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -521,13 +521,30 @@ class CodexSource:
 
     # --- conversations ------------------------------------------------------------
 
-    def load_threads(self) -> list[ThreadInfo]:
+    def load_threads(
+        self,
+        *,
+        updated_after: float | None = None,
+        extra_ids: Iterable[str] = (),
+        limit: int | None = None,
+    ) -> list[ThreadInfo]:
         """All conversations except automation runs (unless cfg.codex_include_automation)."""
 
-        threads = self._load_all()
+        if getattr(self._load_all, "_supports_window", False) and (
+            updated_after is not None or extra_ids or limit is not None
+        ):
+            threads = self._load_all(  # type: ignore[call-arg]
+                updated_after=updated_after,
+                extra_ids=extra_ids,
+                limit=limit,
+            )
+        else:
+            threads = self._load_all()
         if getattr(self.cfg, "codex_include_automation", False):
             return threads
         return [info for info in threads if info.thread_source != "automation"]
+
+    load_threads._supports_window = True  # type: ignore[attr-defined]
 
     def _find(self, thread_id: str) -> ThreadInfo | None:
         wanted = thread_id.strip().lower()
@@ -1064,7 +1081,11 @@ class CodexSource:
 
         if limit <= 0:
             return []
-        threads = [info for info in self.load_threads() if not (info.is_subagent or info.archived)]
+        threads = [
+            info
+            for info in self.load_threads(limit=max(limit * 4, 200))
+            if not (info.is_subagent or info.archived)
+        ]
         pid = self._pid()
         app_start = self._app_start(pid)
         with self._lock:
@@ -1210,17 +1231,19 @@ class CodexSource:
     # --- writing -------------------------------------------------------------------
 
     def submit_send(self, thread_id: str, text: str, *, nonce: str, if_busy: str = "wait",
-                    clash_check: bool = True) -> str:
+                    clash_check: bool = True, remote_action: str | None = None) -> str:
         """Start a raw "codex" job that sends text (led by nonce) and follows the turn; returns the job id."""
 
-        info, params = self._send_params(thread_id, text, nonce=nonce, if_busy=if_busy)
+        info, params = self._send_params(thread_id, text, nonce=nonce, if_busy=if_busy,
+                                         remote_action=remote_action)
         with self._send_lock:
             if clash_check:
                 self._refuse_clash(info.id)
             job_id = jobs.create_job("codex", params)
         return self._spawn(job_id)
 
-    def _send_params(self, thread_id: str, text: str, *, nonce: str, if_busy: str) -> tuple[ThreadInfo, dict[str, Any]]:
+    def _send_params(self, thread_id: str, text: str, *, nonce: str, if_busy: str,
+                     remote_action: str | None = None) -> tuple[ThreadInfo, dict[str, Any]]:
         """The checks of a send that need no lock, and the job's parameters (ValueError when refused)."""
 
         if not text.strip():
@@ -1251,6 +1274,8 @@ class CodexSource:
             "if_busy": if_busy,
             "timeout_s": SEND_TIMEOUT_S,
         }
+        if remote_action:
+            params["remote_action"] = remote_action
         return info, params
 
     @staticmethod
@@ -1364,7 +1389,8 @@ class CodexSource:
                     raise ValueError(tr('The previous answer is still being sent; please wait'))
             # An existing Telegram-started job may still be following the ended turn. Only
             # another reply to this call clashes; the worker checks the conversation is idle.
-            job_id = self.submit_send(info.id, envelope, nonce=marker, if_busy="fail", clash_check=False)
+            job_id = self.submit_send(info.id, envelope, nonce=marker, if_busy="fail", clash_check=False,
+                                      remote_action="answer")
         return {"via": "app_tools", "job_id": job_id}
 
     def implement_plan(self, thread_id: str, turn_id: str, *, nonce: str) -> str:
@@ -1378,7 +1404,8 @@ class CodexSource:
         info = self._desktop_thread(thread_id)
         if self.busy(info.id):
             raise ValueError(tr('This conversation is running; wait until the turn ends before implementing a plan.'))
-        _, params = self._send_params(info.id, IMPLEMENT_PLAN_PREFIX, nonce=nonce, if_busy="fail")
+        _, params = self._send_params(info.id, IMPLEMENT_PLAN_PREFIX, nonce=nonce, if_busy="fail",
+                                      remote_action="send")
 
         def sendable(plan: str) -> None:
             text = f"{IMPLEMENT_PLAN_PREFIX}\n{plan}"

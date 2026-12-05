@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
+from agent_telegram.fsutil import sqlite_change_fingerprint
 from agent_telegram.i18n import tr
 from agent_telegram.tgbridge import progress
 from agent_telegram.tgbridge.model import ANTIGRAVITY, Event, ProgressEvent, SessionView, TurnEvent
@@ -300,30 +301,57 @@ def resolve_transcript(root: Path, conversation_id: str) -> Path:
     return live
 
 
-def _merge_archived_rows(name: str, root: Path, rows: dict[str, _Meta]) -> None:
-    """Include archived desktop conversations that are no longer in `rows`."""
+_ARCHIVE_CACHE_LOCK = threading.Lock()
+_ARCHIVE_DIR_CACHE: dict[tuple[str, str], tuple[tuple[int, int], dict[str, _Meta]]] = {}
+_ARCHIVE_ENTRY_CACHE: dict[str, tuple[tuple[int, int, int], _Meta | None]] = {}
+
+
+def _load_archived_rows(name: str, root: Path) -> dict[str, _Meta]:
+    """Return cached archived desktop conversations for ``root``."""
 
     if Path(root).name != "antigravity":
-        return
+        return {}
     arch_root = archive_dir(root)
-    if not arch_root.is_dir():
-        return
     try:
-        entries = list(arch_root.iterdir())
+        root_st = arch_root.stat()
+        entries = [entry for entry in os.scandir(arch_root) if entry.is_dir()]
     except OSError:
-        return
-    for item in entries:
-        if not item.is_dir():
+        return {}
+    dir_key = (name, str(arch_root.resolve()).casefold())
+    dir_sig = (root_st.st_mtime_ns, len(entries))
+    with _ARCHIVE_CACHE_LOCK:
+        cached_dir = _ARCHIVE_DIR_CACHE.get(dir_key)
+        if cached_dir is not None and cached_dir[0] == dir_sig:
+            return cached_dir[1]
+
+    archived_rows: dict[str, _Meta] = {}
+    root_path = Path(root)
+    for entry in entries:
+        cid = entry.name
+        if not cid:
             continue
-        cid = item.name
-        if not cid or cid in rows:
-            continue
+        item = Path(entry.path)
         tp = item / "transcript.jsonl"
-        if not tp.is_file():
+        try:
+            tp_st = tp.stat()
+        except OSError:
             continue
         meta_file = item / "meta.json"
+        try:
+            mst = meta_file.stat()
+            meta_sig = (mst.st_mtime_ns, mst.st_size, tp_st.st_mtime_ns)
+        except OSError:
+            meta_sig = (0, -1, tp_st.st_mtime_ns)
+        ekey = f"{name}\0{entry.path.casefold()}"
+        with _ARCHIVE_CACHE_LOCK:
+            cached_entry = _ARCHIVE_ENTRY_CACHE.get(ekey)
+        if cached_entry is not None and cached_entry[0] == meta_sig:
+            if cached_entry[1] is not None:
+                archived_rows[cid] = cached_entry[1]
+            continue
+
         meta_doc: dict[str, Any] = {}
-        if meta_file.is_file():
+        if meta_sig[1] >= 0:
             try:
                 loaded = json.loads(meta_file.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
@@ -331,26 +359,46 @@ def _merge_archived_rows(name: str, root: Path, rows: dict[str, _Meta]) -> None:
             except (OSError, ValueError, UnicodeError):
                 meta_doc = {}
         if str(meta_doc.get("parent") or ""):
-            continue
-        try:
-            modified = float(meta_doc.get("last_modified") or tp.stat().st_mtime)
-        except (OSError, TypeError, ValueError):
-            modified = 0.0
-        rows[cid] = _Meta(
-            store=name,
-            root=Path(root),
-            conversation_id=cid,
-            title=str(meta_doc.get("title") or ""),
-            cwd=str(meta_doc.get("cwd") or ""),
-            status=str(meta_doc.get("status") or "CASCADE_RUN_STATUS_IDLE"),
-            step_count=int(meta_doc.get("step_count") or 0),
-            last_modified=modified,
-            not_fully_idle=0,
-            killed=0,
-            parent="",
-            index_available=bool(meta_doc),
-            transcript=tp,
-        )
+            meta_obj: _Meta | None = None
+        else:
+            try:
+                modified = float(meta_doc.get("last_modified") or tp_st.st_mtime)
+            except (TypeError, ValueError):
+                modified = 0.0
+            meta_obj = _Meta(
+                store=name,
+                root=root_path,
+                conversation_id=cid,
+                title=str(meta_doc.get("title") or ""),
+                cwd=str(meta_doc.get("cwd") or ""),
+                status=str(meta_doc.get("status") or "CASCADE_RUN_STATUS_IDLE"),
+                step_count=int(meta_doc.get("step_count") or 0),
+                last_modified=modified,
+                not_fully_idle=0,
+                killed=0,
+                parent="",
+                index_available=bool(meta_doc),
+                transcript=tp,
+            )
+            archived_rows[cid] = meta_obj
+        with _ARCHIVE_CACHE_LOCK:
+            if len(_ARCHIVE_ENTRY_CACHE) > 8192:
+                _ARCHIVE_ENTRY_CACHE.clear()
+            _ARCHIVE_ENTRY_CACHE[ekey] = (meta_sig, meta_obj)
+
+    with _ARCHIVE_CACHE_LOCK:
+        if len(_ARCHIVE_DIR_CACHE) > 16:
+            _ARCHIVE_DIR_CACHE.clear()
+        _ARCHIVE_DIR_CACHE[dir_key] = (dir_sig, archived_rows)
+    return archived_rows
+
+
+def _merge_archived_rows(name: str, root: Path, rows: dict[str, _Meta]) -> None:
+    """Include archived desktop conversations that are no longer in `rows`."""
+
+    for cid, meta in _load_archived_rows(name, root).items():
+        if cid not in rows:
+            rows[cid] = meta
 
 
 def _read_proto_varint(data: bytes, pos: int) -> tuple[int, int] | None:
@@ -514,14 +562,23 @@ def query_index(name: str, root: Path) -> dict[str, _Meta]:
         "not_fully_idle,killed,last_user_input_time,last_user_input_step_index,app_data_dir,raw_summary,group_id"
     )
     rows: dict[str, _Meta] = {}
+    archived_rows = _load_archived_rows(name, root)
     uri = f"file:{db.as_posix()}?mode=ro"
     connection = sqlite3.connect(uri, uri=True, timeout=1.0)
     try:
+        connection.execute("PRAGMA temp_store = MEMORY")
         for values in connection.execute(f"SELECT {columns} FROM conversation_summaries"):
             conversation_id = str(values[0] or "")
             if not conversation_id or str(values[10] or ""):
                 continue
             archived, archived_at = _extract_summary_archived(values[19] if isinstance(values[19], bytes) else None)
+            live_tp = root / "brain" / conversation_id / ".system_generated" / "logs" / "transcript.jsonl"
+            if live_tp.is_file():
+                transcript_path = live_tp
+            elif conversation_id in archived_rows and archived_rows[conversation_id].transcript is not None:
+                transcript_path = archived_rows[conversation_id].transcript
+            else:
+                transcript_path = live_tp
             rows[conversation_id] = _Meta(
                 store=name,
                 root=root,
@@ -535,13 +592,15 @@ def query_index(name: str, root: Path) -> dict[str, _Meta]:
                 killed=int(values[15] or 0),
                 parent=str(values[10] or ""),
                 index_available=True,
-                transcript=resolve_transcript(root, conversation_id),
+                transcript=transcript_path,
                 archived=archived,
                 archived_at=archived_at,
             )
     finally:
         connection.close()
-    _merge_archived_rows(name, root, rows)
+    for cid, meta in archived_rows.items():
+        if cid not in rows:
+            rows[cid] = meta
     return rows
 
 
@@ -837,7 +896,7 @@ class AntigravitySource:
         self._baseline: float | None = None
         self._states: dict[str, _State] = {}
         self._rows: dict[str, _Meta] = {}
-        self._db_mtimes: dict[str, tuple[int, int]] = {}
+        self._db_mtimes: dict[str, Any] = {}
         self._store_rows: dict[str, dict[str, _Meta]] = {}
         self._emitted: dict[tuple[str, str], None] = {}
         self._outbox: list[Event] = []
@@ -859,11 +918,14 @@ class AntigravitySource:
 
     def _query_index(self, name: str, root: Path) -> tuple[dict[str, _Meta], str | None]:
         db = root / "conversation_summaries.db"
-        pair = self._mtime_pair(db)
-        if pair == self._db_mtimes.get(name) and name in self._store_rows:
+        fp: Any = sqlite_change_fingerprint(db)
+        if fp is not None and fp == self._db_mtimes.get(name) and name in self._store_rows:
             return dict(self._store_rows[name]), None
         rows = query_index(name, root)
-        self._db_mtimes[name] = pair
+        if fp is not None:
+            self._db_mtimes[name] = fp
+        else:
+            self._db_mtimes.pop(name, None)
         self._store_rows[name] = rows
         return dict(rows), None
 

@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_telegram import i18n
 from agent_telegram.tgbridge import config, state
 from agent_telegram.tgbridge.config import Config, SecretStore
 from agent_telegram.tgbridge.state import MAX_MESSAGES, MAX_SEEN_UPDATES, BridgeState
@@ -112,7 +113,120 @@ def test_config_defaults_are_not_shared() -> None:
     first, second = Config(), Config()
     first.roots.append("D:\\x")
     first.allowed_user_ids.append(1)
+    first.remote_actions.clear()
     assert second.roots == [str(Path.home())] and second.allowed_user_ids == []
+    assert second.remote_actions == list(config.distribution.REMOTE_ACTIONS)
+
+
+def test_remote_actions_config_validation_dedup_and_order(tmp_path: Path) -> None:
+    # Deduplicates and normalizes to canonical order.
+    cfg = Config.load(write_json(tmp_path / "c1.json", {"remote_actions": ["new", "stop", "answer", "stop"]}))
+    assert cfg.remote_actions == ["answer", "stop", "new"]
+    assert cfg.warnings == []
+
+    # Empty list is valid (all remote writes off).
+    empty = Config.load(write_json(tmp_path / "c2.json", {"remote_actions": []}))
+    assert empty.remote_actions == [] and empty.warnings == []
+
+    # Wrong types or unknown values warn and fail closed (all remote writes off, never widening).
+    for bad in ("send", 123, None, True, ["answer", 1], ["answer", "bogus"], [""], ["SEND"]):
+        loaded = Config.load(write_json(tmp_path / "bad.json", {"remote_actions": bad}))
+        assert loaded.remote_actions == []
+        assert len(loaded.warnings) == 1 and " remote_actions " in loaded.warnings[0]
+
+
+def test_remote_actions_policy_live_reload_caching_and_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "config.json"
+    logged: list[tuple[str, str]] = []
+    policy = config.RemoteActionsPolicy(path, log=lambda text, level: logged.append((level, text)))
+
+    # Missing file -> fail closed ([]), one warning per change (not per call).
+    with i18n.use("en"):
+        assert policy.current() == []
+        assert policy.current() == []
+    assert len(logged) == 1 and logged[0][0] == "WARNING"
+    assert logged[0][1] == "config.json is missing; all remote actions are disabled until it is restored"
+
+    # Valid file -> normalized list; repeated calls without stat change do not re-read.
+    write_json(path, {"remote_actions": ["stop", "answer", "stop"]})
+    reads = 0
+    real_read_bytes = config._read_bytes
+
+    def counting_read(p: Path, attempts: int = 5) -> bytes | None:
+        nonlocal reads
+        if p == path:
+            reads += 1
+        return real_read_bytes(p, attempts)
+
+    monkeypatch.setattr(config, "_read_bytes", counting_read)
+    assert policy.current() == ["answer", "stop"]
+    assert policy.current() == ["answer", "stop"]
+    assert policy.current() == ["answer", "stop"]
+    assert reads == 1 and len(logged) == 1
+
+    # File disappears after a valid read -> fail closed ([]), one warning, then restored -> valid again.
+    path.unlink()
+    with i18n.use("en"):
+        assert policy.current() == []
+        assert policy.current() == []
+    assert len(logged) == 2 and logged[1][0] == "WARNING"
+    assert logged[1][1] == "config.json is missing; all remote actions are disabled until it is restored"
+    write_json(path, {"remote_actions": ["answer", "send"]})
+    assert policy.current() == ["answer", "send"]
+    assert reads == 2 and len(logged) == 2
+
+    # File vanishes between stat() and _read_bytes() -> fail closed ([]), one warning, then recovers.
+    write_json(path, {"remote_actions": ["stop"]})
+    monkeypatch.setattr(config, "_read_bytes", lambda p, attempts=5: None if p == path else real_read_bytes(p, attempts))
+    with i18n.use("en"):
+        assert policy.current() == []
+    assert len(logged) == 3 and logged[2][0] == "WARNING"
+    assert logged[2][1] == "config.json is missing; all remote actions are disabled until it is restored"
+    monkeypatch.setattr(config, "_read_bytes", counting_read)
+    assert policy.current() == ["stop"]
+    assert reads == 3 and len(logged) == 3
+
+    # Key absent in a valid JSON object -> distribution default.
+    write_json(path, {"machine": "pc1"})
+    assert policy.current() == list(config.distribution.REMOTE_ACTIONS)
+    assert reads == 4 and len(logged) == 3
+
+    # Corrupt JSON -> fail closed ([]), one warning per change (not per call).
+    path.write_text("{broken", encoding="utf-8")
+    assert policy.current() == []
+    assert policy.current() == []
+    assert len(logged) == 4 and logged[3][0] == "WARNING"
+
+    # Invalid action -> fail closed ([]), one warning for this change.
+    write_json(path, {"remote_actions": ["answer", "bogus"]})
+    assert policy.current() == []
+    assert policy.current() == []
+    assert len(logged) == 5
+
+    # Wrong type -> fail closed ([]), one warning for this change.
+    write_json(path, {"remote_actions": "send"})
+    assert policy.current() == []
+    assert policy.current() == []
+    assert len(logged) == 6
+
+    # Unreadable file -> fail closed ([]), one warning per change.
+    def deny_read(p: Path, attempts: int = 5) -> bytes | None:
+        if p == path:
+            raise PermissionError("access denied")
+        return real_read_bytes(p, attempts)
+
+    write_json(path, {"remote_actions": ["send"]})
+    monkeypatch.setattr(config, "_read_bytes", deny_read)
+    assert policy.current() == []
+    assert policy.current() == []
+    assert len(logged) == 7
+
+    # Recovery once readable again.
+    monkeypatch.setattr(config, "_read_bytes", counting_read)
+    assert policy.current() == ["send"]
+    assert len(logged) == 7
 
 
 def test_config_round_trip_with_sorted_keys_and_no_warnings(tmp_path: Path) -> None:

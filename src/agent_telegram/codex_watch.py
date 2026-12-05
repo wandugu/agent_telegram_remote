@@ -591,7 +591,13 @@ class Watcher:
 
     def _refresh(self, now: float) -> None:
         try:
-            threads = self.load_threads()
+            if getattr(self.load_threads, "_supports_window", False):
+                threads = self.load_threads(  # type: ignore[call-arg]
+                    updated_after=now - self.config.active_window_s - 60.0,
+                    extra_ids=self.watches.keys(),
+                )
+            else:
+                threads = self.load_threads()
         except (sqlite3.Error, OSError) as exc:
             text = tr('Failed to read Codex conversations: {v0}', v0=exc)
             if text != self._load_error:

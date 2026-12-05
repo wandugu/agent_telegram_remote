@@ -37,6 +37,8 @@ def test_distribution_defaults_when_missing(tmp_path):
     assert cfg.pi_enabled is distribution.PI_ENABLED
     assert cfg.dsh_enabled is distribution.DSH_ENABLED
     assert not cfg.antigravity_enabled and not cfg.pi_enabled and not cfg.dsh_enabled
+    assert cfg.remote_actions == list(distribution.REMOTE_ACTIONS)
+    assert cfg.remote_actions == ['answer', 'approve', 'send', 'stop']
     assert distribution.RESTART_COMMAND == r'powershell -ExecutionPolicy Bypass -File .\install_task.ps1 -Action Install'
 
 
@@ -85,14 +87,19 @@ def test_cli_help_uses_saved_language(language, capsys):
 
 
 def test_config_show_effective_values_and_defaults_without_secrets(monkeypatch, capsys):
-    save_raw({'language': 'en', 'summary_chars': 777, 'machine': 'pc1'})
+    proxy = 'http://user:secret@127.0.0.1:7897'
+    save_raw({'language': 'en', 'summary_chars': 777, 'machine': 'pc1', 'proxy': proxy})
     monkeypatch.setattr(config, 'load_bot_token', lambda: pytest.fail('config must not read bot tokens'))
     assert cli.main(['config', 'show']) == 0
     lines = capsys.readouterr().out.splitlines()
     assert 'summary_chars = 777' in lines
     assert 'language = "en" (default)' in lines
     assert 'pi_enabled = false (default)' in lines
+    assert 'remote_actions = ["answer", "approve", "send", "stop"] (default)' in lines
     assert 'machine = "pc1"' in lines
+    assert 'proxy = "http://127.0.0.1:7897"' in lines
+    assert not any('user:secret' in line for line in lines)
+    assert Config.load().proxy == proxy
     assert len(lines) == len(Config().to_dict())
     assert not any('token' in line.lower() for line in lines)
     assert not CJK.search('\n'.join(lines))
@@ -109,15 +116,23 @@ def test_config_show_effective_values_and_defaults_without_secrets(monkeypatch, 
     ('roots', 'C:\\proj,C:\\other', ['C:\\proj', 'C:\\other']),
     ('content_exclude', '["C:\\\\private", "C:\\\\hidden"]', ['C:\\private', 'C:\\hidden']),
     ('codex_remote_hosts', '', []), ('language', 'english', 'en'),
+    ('remote_actions', '["answer","approve"]', ['answer', 'approve']),
+    ('remote_actions', 'answer,approve,send', ['answer', 'approve', 'send']),
+    ('remote_actions', '["stop","answer","stop"]', ['answer', 'stop']),
+    ('remote_actions', '[]', []),
 ])
-def test_config_set_parses_validates_and_saves(key, value, expected, capsys):
+def test_config_set_parses_validates_and_saves(key, value, expected, monkeypatch, capsys):
     save_raw({'language': 'en'})
+    monkeypatch.setattr(cli, 'running_status', lambda _cfg, timeout=3.0: {'service': 'tgbridge', 'remote_actions': []})
     assert cli.main(['config', 'set', key, value]) == 0
     raw = json.loads(config.config_path().read_text(encoding='utf-8'))
     assert raw[key] == expected
     assert not Config.load().warnings
     out = capsys.readouterr().out
-    assert distribution.RESTART_COMMAND in out and not CJK.search(out)
+    if key == 'remote_actions':
+        assert 'no restart needed' in out and distribution.RESTART_COMMAND not in out and not CJK.search(out)
+    else:
+        assert distribution.RESTART_COMMAND in out and not CJK.search(out)
 
 
 @pytest.mark.parametrize(('key', 'value'), [
@@ -126,6 +141,7 @@ def test_config_set_parses_validates_and_saves(key, value, expected, capsys):
     ('active_window_h', 'x'), ('quota_enabled', 'maybe'),
     ('proxy', 'socks5://localhost:1080'), ('proxy', 'http://'),
     ('roots', '[1,2]'), ('roots', '["broken"'), ('language', 'fr'),
+    ('remote_actions', '["answer","unknown"]'), ('remote_actions', '[1,2]'), ('remote_actions', '["SEND"]'),
     ('chat_id', '-1001'), ('allowed_user_ids', '[42]'),
     ('bot_username', 'testbot'), ('warnings', '[]'), ('unknown', 'x'),
 ])
@@ -138,8 +154,9 @@ def test_config_set_refuses_invalid_or_protected_without_saving(key, value, caps
     assert out.strip() and not CJK.search(out)
 
 
-def test_config_unset_restores_defaults_and_preserves_binding(capsys):
+def test_config_unset_restores_defaults_and_preserves_binding(monkeypatch, capsys):
     save_raw({'language': 'en', 'summary_chars': 777, 'chat_id': -1001, 'allowed_user_ids': [42]})
+    monkeypatch.setattr(cli, 'running_status', lambda _cfg, timeout=3.0: {'service': 'tgbridge', 'remote_actions': []})
     assert cli.main(['config', 'unset', 'summary_chars']) == 0
     cfg = Config.load()
     assert cfg.summary_chars == Config().summary_chars
@@ -148,8 +165,67 @@ def test_config_unset_restores_defaults_and_preserves_binding(capsys):
     assert cli.main(['config', 'unset', 'chat_id']) == 2
     capsys.readouterr()
     assert Config.load().chat_id == -1001
+    assert cli.main(['config', 'set', 'remote_actions', '["answer"]']) == 0
+    assert 'no restart needed' in capsys.readouterr().out
+    assert Config.load().remote_actions == ['answer']
+    assert cli.main(['config', 'unset', 'remote_actions']) == 0
+    unset_out = capsys.readouterr().out
+    assert 'no restart needed' in unset_out and distribution.RESTART_COMMAND not in unset_out
+    assert Config.load().remote_actions == list(distribution.REMOTE_ACTIONS)
     assert cli.main(['config', 'unset', 'language']) == 0
     assert Config.load().language == ''
+
+
+@pytest.mark.parametrize('argv', [
+    ['config', 'set', 'remote_actions', 'answer,send'],
+    ['config', 'unset', 'remote_actions'],
+])
+def test_config_remote_actions_probes_running_bridge_branches(argv, monkeypatch, capsys):
+    save_raw({'language': 'en'})
+    timeouts: list[float] = []
+
+    def probe_with(status):
+        def _probe(_cfg, timeout=3.0):
+            timeouts.append(timeout)
+            return status
+        return _probe
+
+    # 1) Live bridge answering with remote_actions -> takes effect immediately (no restart).
+    monkeypatch.setattr(cli, 'running_status', probe_with({'service': 'tgbridge', 'remote_actions': ['answer']}))
+    assert cli.main(argv) == 0
+    live_out = capsys.readouterr().out
+    assert 'takes effect immediately' in live_out or 'take effect immediately' in live_out
+    assert distribution.RESTART_COMMAND not in live_out
+    assert not CJK.search(live_out)
+    assert timeouts[-1] <= 2.0
+
+    # 2) Older bridge answering without remote_actions -> older-version notice + restart hint.
+    monkeypatch.setattr(cli, 'running_status', probe_with({'service': 'tgbridge', 'version': '2'}))
+    assert cli.main(argv) == 0
+    old_out = capsys.readouterr().out
+    assert 'older version' in old_out and 'after a restart' in old_out
+    assert distribution.RESTART_COMMAND in old_out
+    assert not CJK.search(old_out)
+
+    # 3) No bridge answering -> saved; bridge applies when it starts.
+    monkeypatch.setattr(cli, 'running_status', probe_with(None))
+    assert cli.main(argv) == 0
+    stopped_out = capsys.readouterr().out
+    assert 'Saved; the bridge applies it when it starts.' in stopped_out
+    assert distribution.RESTART_COMMAND not in stopped_out
+    assert not CJK.search(stopped_out)
+
+    # Verify Chinese output for the new branches as well.
+    save_raw({'language': 'zh'})
+    monkeypatch.setattr(cli, 'running_status', probe_with({'service': 'tgbridge'}))
+    assert cli.main(argv) == 0
+    old_zh = capsys.readouterr().out
+    assert '旧版本' in old_zh and distribution.RESTART_COMMAND in old_zh
+
+    monkeypatch.setattr(cli, 'running_status', probe_with(None))
+    assert cli.main(argv) == 0
+    stopped_zh = capsys.readouterr().out
+    assert '已保存；桥启动时会应用此配置。' in stopped_zh and distribution.RESTART_COMMAND not in stopped_zh
 
 
 def test_chinese_config_errors_remain_identical():

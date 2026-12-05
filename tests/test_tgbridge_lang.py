@@ -72,6 +72,7 @@ def test_lang_broadcast_query_is_one_silent_line_with_machine_buttons(bridge):
     ("zh-CN", "zh"), ("ZH_cn", "zh"), ("中文", "zh"),
 ])
 def test_lang_broadcast_switch_aliases_persist_and_confirm_in_new_language(bridge, value, expected):
+    config_path().write_text("{}", encoding="utf-8")
     i18n.set_language("zh" if expected == "en" else "en")
     send(bridge, "/lang " + value)
     assert i18n.current() == bridge.cfg.language == expected
@@ -87,7 +88,7 @@ def test_lang_broadcast_switch_aliases_persist_and_confirm_in_new_language(bridg
 
 def test_lang_rereads_disk_and_preserves_every_other_key(bridge):
     path = config_path()
-    original = {"language": "zh", "chat_id": -1009, "allowed_user_ids": [71], "proxy": "direct",
+    original = {"language": "zh", "chat_id": -1009, "allowed_user_ids": [71], "proxy": "",
                 "future_key": {"keep": [False, 0, "untouched"]}, "recent_n": 17}
     path.write_text(json.dumps(original), encoding="utf-8")
     bridge.cfg.recent_n = 3
@@ -96,6 +97,7 @@ def test_lang_rereads_disk_and_preserves_every_other_key(bridge):
 
 
 def test_lang_reregisters_the_same_scoped_menu_in_the_new_language(bridge):
+    config_path().write_text("{}", encoding="utf-8")
     bridge._set_commands()
     old = bridge.api.sent("set_commands")[-1]
     send(bridge, "/lang en")
@@ -108,6 +110,7 @@ def test_lang_reregisters_the_same_scoped_menu_in_the_new_language(bridge):
 
 @pytest.mark.parametrize("reason", [OWNER_LOCK, "security lock"])
 def test_lang_works_while_locked_without_unlock_or_confirmation(bridge, reason):
+    config_path().write_text("{}", encoding="utf-8")
     bridge.state.set_locked(True, reason)
     send(bridge, "/lang")
     assert bridge.api.sent()[-1]["buttons"]
@@ -126,6 +129,7 @@ def test_lang_unknown_value_replies_with_usage_without_changing_state(bridge, va
 
 @pytest.mark.parametrize("language", ["en", "zh"])
 def test_lang_buttons_switch_only_this_machine_and_work_while_locked(bridge, language):
+    config_path().write_text("{}", encoding="utf-8")
     i18n.set_language("zh" if language == "en" else "en")
     bridge.state.set_locked(True, "security lock")
     send(bridge, "/lang")
@@ -172,7 +176,7 @@ def test_lang_unknown_button_value_gets_usage(bridge):
     assert i18n.current() == "zh"
 
 
-@pytest.mark.parametrize("content", ["{broken", "[]"])
+@pytest.mark.parametrize("content", ["{broken", "[]", '{"remote_actions":["unknown"]}'])
 def test_lang_damaged_config_is_not_overwritten_or_reported_as_success(bridge, content):
     path = config_path()
     path.write_text(content, encoding="utf-8")
@@ -181,7 +185,26 @@ def test_lang_damaged_config_is_not_overwritten_or_reported_as_success(bridge, c
     assert not bridge.api.sent("set_commands")
 
 
+@pytest.mark.parametrize("via_button", [False, True])
+def test_lang_does_not_recreate_a_missing_config_or_restore_writes(bridge, via_button):
+    path = config_path()
+    path.write_text('{"remote_actions":["send"]}', encoding="utf-8")
+    bridge._remote_actions_source = config_module.RemoteActionsPolicy(path)
+    assert bridge.status()["remote_actions"] == ["send"]
+    path.unlink()
+    if via_button:
+        tap(bridge, "lang:en:42")
+    else:
+        send(bridge, "/lang en")
+    assert not path.exists() and i18n.current() == "zh"
+    assert bridge.status()["remote_actions"] == []
+    assert not bridge.api.sent("set_commands")
+    assert bridge.api.sent()[-1]["text"] == i18n.tr('Could not save the language. Check the bridge log.')
+    assert "config.json" in bridge.log.text_path.read_text(encoding="utf-8")
+
+
 def test_lang_menu_failure_does_not_lose_the_saved_language(bridge, monkeypatch):
+    config_path().write_text("{}", encoding="utf-8")
     def failed(*args, **kwargs):
         raise TelegramError("offline")
     monkeypatch.setattr(bridge.api, "set_commands", failed)

@@ -39,6 +39,9 @@ def test_missing_config_uses_english_and_disables_optional_readers(tmp_path, cap
     assert distribution.DEFAULT_LANGUAGE == "en"
     assert not cfg.antigravity_enabled and not cfg.pi_enabled and not cfg.dsh_enabled
     assert not distribution.ANTIGRAVITY_ENABLED and not distribution.PI_ENABLED and not distribution.DSH_ENABLED
+    assert distribution.REMOTE_ACTIONS == ("answer", "approve", "send", "stop")
+    assert cfg.remote_actions == ["answer", "approve", "send", "stop"]
+    assert "new" not in cfg.remote_actions
     assert distribution.RESTART_COMMAND == (
         r"powershell -ExecutionPolicy Bypass -File .\install_task.ps1 -Action Install"
     )
@@ -46,6 +49,45 @@ def test_missing_config_uses_english_and_disables_optional_readers(tmp_path, cap
     assert "Language: en." in capsys.readouterr().out
     assert i18n.current() == "en"
     assert not config.config_path().exists()
+
+
+def test_standalone_default_refuses_new_out_of_the_box(tmp_path):
+    from agent_telegram.tgbridge.bridge import Bridge, BridgeLog
+    from agent_telegram.tgbridge.state import BridgeState
+    from test_tgbridge_bridge import CHAT, OWNER, FakeAPI, FakePresence, _message
+
+    cfg = config.Config(machine="pc1", chat_id=CHAT, allowed_user_ids=[OWNER], roots=[str(tmp_path)])
+    assert cfg.remote_actions == ["answer", "approve", "send", "stop"]
+    api = FakeAPI()
+    bridge = Bridge(
+        cfg,
+        BridgeState(tmp_path / "state.json"),
+        api,
+        redact=lambda text: text,
+        presence=FakePresence(False),
+        log=BridgeLog(tmp_path / "logs"),
+        clock=lambda: 1_790_800_000.0,
+        synchronous=True,
+    )
+    bridge.me = api.get_me()
+    assert bridge.status()["remote_actions"] == ["answer", "approve", "send", "stop"]
+
+    # Plain /new in General replies once with a silent, button-free runnable command.
+    bridge.handle_update({"update_id": 1, "message": _message("/new")})
+    assert not bridge.wizards and len(api.sent()) == 1
+    general_reply = api.sent()[-1]
+    assert not general_reply.get("buttons") and general_reply["silent"] is True
+    assert "[pc1] new is turned off; enable:" in general_reply["text"]
+    assert 'agent_telegram config set remote_actions "answer,approve,send,stop,new"' in general_reply["text"]
+    assert "…" not in general_reply["text"]
+
+    # Targeted /new@thisbot gets the refusal with the standalone module command.
+    bridge.handle_update({"update_id": 2, "message": _message("/new@pc1_bot")})
+    assert not bridge.wizards and len(api.sent()) == 2
+    reply = api.sent()[-1]["text"]
+    assert "new is turned off on pc1" in reply
+    assert 'agent_telegram config set remote_actions "answer,approve,send,stop,new"' in reply
+    assert "…" not in reply
 
 
 def test_module_help_defaults_to_english(tmp_path):

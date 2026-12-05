@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib
 import os
 import sys
 import threading
@@ -14,10 +15,21 @@ from pathlib import Path
 from typing import Any
 
 from agent_telegram import jobs
+class runlog:  # agent-telegram ships no web run log
+    class RunLog:
+        def __init__(self, *args, **kwargs): pass
+        def emit(self, *args, **kwargs): pass
+        def install_handler(self): pass
+        def job(self, job_id):
+            from contextlib import nullcontext
+            return nullcontext()
+    @staticmethod
+    def job_provider(*args): return None
 
 HEARTBEAT_S = 30.0
 FINAL_STATE_ATTEMPTS = 3
 FINAL_STATE_RETRY_S = 1.0
+_RUN_LOG = runlog.RunLog("worker")
 
 
 @dataclass
@@ -40,6 +52,9 @@ class JobContext:
 
     def phase(self, name: str, **extra: Any) -> None:
         jobs.update_state(self.job_id, phase=name, **extra)
+        if self.kind in jobs.WEB_JOB_KINDS and name != self.current_phase:
+            _RUN_LOG.emit("job_phase", job_id=self.job_id, kind=self.kind, stage=name,
+                          provider=runlog.job_provider(self.kind, self.params))
         self.current_phase = name
         self.log(f"phase={name}")
 
@@ -67,7 +82,12 @@ def _run_selftest(ctx: JobContext) -> dict[str, Any]:
     return {"ok": True, "status": "succeeded", "slept_s": seconds}
 
 
-def handler_for(kind: str) -> Callable[[JobContext], dict[str, Any]]:
+def handler_for(kind: str, params: dict[str, Any] | None = None) -> Callable[[JobContext], dict[str, Any]]:
+    if params and params.get("outcome"):
+        targets = importlib.import_module("agent_telegram.dispatch.targets")
+        if kind in targets.NATIVE_KINDS:
+            outcome = importlib.import_module("agent_telegram.dispatch.outcome")
+            return outcome.run_outcome
     if kind == "codex":
         from agent_telegram.codex_send import run_codex_send
 
@@ -85,6 +105,32 @@ def run_job(job_id: str, handler: Callable[[JobContext], dict[str, Any]] | None 
         return 0
     if ctx.params.get("_dispatch_managed"):
         raise ValueError("Shared-dispatcher tasks are unsupported in this standalone bridge.")
+    if ctx.kind not in jobs.WEB_JOB_KINDS:
+        return _execute_job(ctx, handler)[0]
+    _RUN_LOG.install_handler()
+    with _RUN_LOG.job(job_id):
+        started = time.monotonic()
+        status = "failed"
+        provider = runlog.job_provider(ctx.kind, ctx.params)
+        _RUN_LOG.emit("job_started", kind=ctx.kind, provider=provider)
+        try:
+            exit_code, status = _execute_job(ctx, handler)
+            return exit_code
+        except BaseException as exc:
+            _log_job_failure(ctx, exc)
+            raise
+        finally:
+            _RUN_LOG.emit("job_finished", kind=ctx.kind, status=status, provider=provider,
+                          duration_s=round(time.monotonic() - started, 3))
+
+
+def _log_job_failure(ctx: JobContext, exc: BaseException) -> None:
+    _RUN_LOG.emit("job_failed", kind=ctx.kind, stage=ctx.current_phase or "starting", exc=exc,
+                  message_code="job_failed", provider=runlog.job_provider(ctx.kind, ctx.params))
+
+
+def _execute_job(ctx: JobContext, handler: Callable[[JobContext], dict[str, Any]] | None) -> tuple[int, str]:
+    job_id = ctx.job_id
     pid = os.getpid()
     jobs.update_state(
         job_id,
@@ -103,7 +149,7 @@ def run_job(job_id: str, handler: Callable[[JobContext], dict[str, Any]] | None 
 
     threading.Thread(target=heartbeat, name="agent_telegram-heartbeat", daemon=True).start()
     try:
-        result = (handler or handler_for(ctx.kind))(ctx)
+        result = (handler or handler_for(ctx.kind, ctx.params))(ctx)
         result.setdefault("ok", True)
         result.setdefault("status", "succeeded")
         warnings = list(result.get("warnings") or [])
@@ -111,8 +157,10 @@ def run_job(job_id: str, handler: Callable[[JobContext], dict[str, Any]] | None 
         jobs.write_result(job_id, result)
     except BaseException as exc:  # noqa: BLE001 - every failure must be recorded
         stop.set()
+        if ctx.kind in jobs.WEB_JOB_KINDS:
+            _log_job_failure(ctx, exc)
         _record_failure(ctx, exc)
-        return 1
+        return 1, "failed"
     # result.json already holds the success; a failed state update must never
     # replace it. refresh_state adopts the terminal result once this process exits.
     for attempt in range(FINAL_STATE_ATTEMPTS):
@@ -123,13 +171,22 @@ def run_job(job_id: str, handler: Callable[[JobContext], dict[str, Any]] | None 
             ctx.log(f"final state update failed ({attempt + 1}/{FINAL_STATE_ATTEMPTS}): {exc}")
             if attempt + 1 < FINAL_STATE_ATTEMPTS:
                 time.sleep(FINAL_STATE_RETRY_S)
-    return 0
+    return 0, result["status"]
 
 
 def _record_failure(ctx: JobContext, exc: BaseException) -> None:
     ctx.log(traceback.format_exc())
     error = f"{type(exc).__name__}: {exc}"
     details = getattr(exc, "details", None)
+    details = dict(details) if isinstance(details, dict) else {}
+    arguments = ctx.params.get("arguments") or {}
+    if (ctx.kind == "video" and ctx.params.get("action") in {"collect", "usage"}
+            or ctx.kind == "web_operation" and ctx.params.get("operation") == "conversations"
+            and isinstance(arguments, dict) and arguments.get("provider") == "gemini"):
+        details["request_submitted"] = False
+    elif (ctx.kind == "video" or ctx.params.get("provider") == "gemini") and isinstance(
+            metadata := getattr(exc, "metadata", None), dict) and "request_submitted" in metadata:
+        details.setdefault("request_submitted", metadata["request_submitted"])
     jobs.write_result(
         ctx.job_id,
         {
@@ -137,7 +194,7 @@ def _record_failure(ctx: JobContext, exc: BaseException) -> None:
             "status": "failed",
             "error": error,
             "error_type": type(exc).__name__,
-            **(details if isinstance(details, dict) else {}),
+            **details,
         },
     )
     jobs.update_state(ctx.job_id, status="failed", phase="failed", finished_at=jobs.now_iso(), error=error)

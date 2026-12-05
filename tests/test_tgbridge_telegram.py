@@ -976,3 +976,253 @@ def test_rate_limiter_is_thread_safe():
 def test_rate_limiter_rejects_zero_budget():
     with pytest.raises(ValueError):
         RateLimiter(0, 1.0)
+
+
+# -- loopback-only API base override ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("http://127.0.0.1:8080", "http://127.0.0.1:8080"),
+        ("http://[::1]:8080", "http://[::1]:8080"),
+        ("http://localhost:8080", "http://localhost:8080"),
+        ("  HTTP://LOCALHOST:9001  ", "http://localhost:9001"),
+    ],
+)
+def test_api_base_override_accepts_loopback_http_with_port(make_api, monkeypatch, caplog, raw, expected):
+    assert telegram_api.API_BASE == "https://api.telegram.org"
+    monkeypatch.setenv("TGBRIDGE_API_BASE", raw)
+    caplog.set_level(logging.WARNING, logger=telegram_api.__name__)
+
+    api, server = make_api(ok({"id": 1}))
+    assert api.get_me() == {"id": 1}
+
+    assert str(server.requests[0].url) == f"{expected}/bot{TOKEN}/getMe"
+    assert not [r for r in caplog.records if r.name == telegram_api.__name__]
+
+
+def test_api_base_override_blank_uses_default_without_warning(make_api, monkeypatch, caplog):
+    monkeypatch.setenv("TGBRIDGE_API_BASE", "   ")
+    caplog.set_level(logging.WARNING, logger=telegram_api.__name__)
+
+    api, server = make_api(ok({"id": 1}))
+    api.get_me()
+
+    assert str(server.requests[0].url) == f"https://api.telegram.org/bot{TOKEN}/getMe"
+    assert not [r for r in caplog.records if r.name == telegram_api.__name__]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "https://evil",
+        "https://127.0.0.1:8080",
+        "http://127.0.0.1.evil.com:1",
+        "http://user:supersecret99@127.0.0.1:1",
+        "http://@127.0.0.1:1",
+        "http://10.0.0.1:1",
+        "http://127.0.0.2:1",
+        "http://0.0.0.0:1",
+        "http://127.0.0.1",
+        "http://localhost",
+        "http://[::1]",
+        "http://127.0.0.1:",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:70000",
+        "http://127.0.0.1:08080",
+        "http://127.0.0.1:8080/",
+        "http://127.0.0.1:8080/bot",
+        "http://127.0.0.1:8080?x=1",
+        "http://127.0.0.1:8080?",
+        "http://127.0.0.1:8080#frag",
+        "http://127.0.0.1:8080\\path",
+    ],
+)
+def test_api_base_override_rejects_non_loopback_and_malformed_values(make_api, monkeypatch, caplog, bad):
+    monkeypatch.setenv("TGBRIDGE_API_BASE", bad)
+    caplog.set_level(logging.WARNING, logger=telegram_api.__name__)
+
+    api, server = make_api(ok({"id": 1}), ok({"id": 1}))
+    api.get_me()
+    api.get_me()
+
+    # Falls back to real API and logs exactly one WARNING without echoing userinfo/secrets.
+    assert [str(r.url) for r in server.requests] == [f"https://api.telegram.org/bot{TOKEN}/getMe"] * 2
+    warnings = [r for r in caplog.records if r.name == telegram_api.__name__ and r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "TGBRIDGE_API_BASE" in warnings[0].getMessage()
+    assert "supersecret99" not in caplog.text
+    assert "user:" not in caplog.text
+
+
+@pytest.mark.parametrize("base", ["http://127.0.0.1:54321", "http://[::1]:54321", "http://localhost:54321"])
+def test_loopback_api_base_keeps_token_redacted_in_errors_and_logs(make_api, monkeypatch, caplog, base):
+    monkeypatch.setenv("TGBRIDGE_API_BASE", base)
+    caplog.set_level(logging.DEBUG)
+    secret_tail = TOKEN.split(":", 1)[1]
+    api, _ = make_api(
+        httpx.ConnectError(f"cannot reach {base}/bot{TOKEN}/getMe"),
+        fail(400, f"Bad Request for {base}/bot{TOKEN}/sendMessage"),
+        httpx.ConnectError(f"encoded {base}/bot{TOKEN.replace(':', '%3a')}/getUpdates"),
+        httpx.ConnectError(f"other {base}/bot999:shortsecret/getMe via proxy http://127.0.0.1:7897"),
+    )
+
+    for index in range(4):
+        with pytest.raises(TelegramError) as caught:
+            api.call("getMe")
+        text = f"{caught.value} {caught.value!r} {caught.value.description}"
+        assert TOKEN not in text
+        assert secret_tail not in text
+        assert "shortsecret" not in text
+        assert f"{base}/bot" not in text
+        assert telegram_api.SCRUB_MARK in caught.value.description
+        if index == 3:
+            assert "http://127.0.0.1:7897" in caught.value.description
+    assert TOKEN not in caplog.text
+    assert secret_tail not in caplog.text
+
+
+def test_fake_telegram_server_methods_faults_and_restart(monkeypatch):
+    from fake_telegram import FakeTelegramServer
+
+    sleeps: list[float] = []
+    with FakeTelegramServer(chat_id=CHAT, owner_id=42, poll_wait_s=0.05) as server:
+        monkeypatch.setenv("TGBRIDGE_API_BASE", server.url)
+        with BotAPI(TOKEN, proxy=None, min_interval_s=0.0, sleep=sleeps.append) as api:
+            me = api.get_me()
+            assert me["is_bot"] is True and me["username"] == server.bot_username
+            chat = api.get_chat(CHAT)
+            assert chat["type"] == "supergroup" and chat["is_forum"] is True
+            member = api.call("getChatMember", {"chat_id": CHAT, "user_id": me["id"]})
+            assert member["status"] == "administrator" and member["can_manage_topics"] is True
+            admins = api.call("getChatAdministrators", {"chat_id": CHAT})
+            assert len(admins) == 2
+            assert api.member_count(CHAT) == 2
+            assert api.webhook_info()["url"] == ""
+            assert api.call("deleteWebhook") is True
+            api.set_commands([("status", "Status")], scope={"type": "chat", "chat_id": CHAT})
+
+            thread_id = api.create_topic(CHAT, "Demo Topic")
+            api.edit_topic(CHAT, thread_id, "Renamed Topic")
+            sent = api.send_message(CHAT, "hello", thread_id=thread_id)
+            assert api.edit_message(CHAT, sent["message_id"], "edited") is not None
+            api.edit_buttons(CHAT, sent["message_id"], [[("OK", "ok:1")]])
+            api.answer_callback("cb-1", "done")
+            assert api.send_document(CHAT, "note.txt", b"abc", caption="doc")["document"]["file_name"] == "note.txt"
+            assert api.send_photo(CHAT, "pic.png", PNG, caption="pic")["photo"]
+            api.delete_message(CHAT, sent["message_id"])
+            api.close_topic(CHAT, thread_id)
+            api.reopen_topic(CHAT, thread_id)
+            api.leave_chat(CHAT)
+
+            # Injected 409 Conflict, HTTP 5xx, and 429 retry_after.
+            server.inject_conflict(1)
+            with pytest.raises(Conflict) as conflict:
+                api.get_updates(None, timeout_s=0)
+            assert conflict.value.code == 409
+
+            server.inject_http_error(503, method="getMe", count=1)
+            with pytest.raises(TelegramError) as err503:
+                api.get_me()
+            assert err503.value.code == 503
+
+            server.inject_rate_limit(2.0, method="getMe", count=1)
+            assert api.get_me()["id"] == server.bot_id
+            assert sleeps == [2.0]
+
+            # Stop and restart on the exact same port.
+            same_port = server.port
+            server.stop()
+            with pytest.raises(TelegramError) as down:
+                api.get_me()
+            assert down.value.code is None
+            server.start()
+            assert server.port == same_port
+            assert api.get_me()["id"] == server.bot_id
+
+        # Recorded calls never contain the bot token.
+        serialized = json.dumps([(c.method, c.params, c.files) for c in server.calls])
+        assert TOKEN not in serialized and TOKEN.split(":", 1)[1] not in serialized
+
+
+def test_api_base_override_bypasses_proxy_including_after_renew(monkeypatch):
+    from fake_telegram import FakeTelegramServer
+
+    proxy_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    proxy_sock.bind(("127.0.0.1", 0))
+    proxy_sock.listen(8)
+    proxy_port = int(proxy_sock.getsockname()[1])
+    proxy_connections: list[tuple[str, int]] = []
+    stop_listener = threading.Event()
+
+    def record_proxy() -> None:
+        proxy_sock.settimeout(0.1)
+        while not stop_listener.is_set():
+            try:
+                conn, addr = proxy_sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            proxy_connections.append(addr)
+            conn.close()
+
+    listener_thread = threading.Thread(target=record_proxy, name="recording-proxy", daemon=True)
+    listener_thread.start()
+    try:
+        with FakeTelegramServer(chat_id=CHAT, owner_id=42, poll_wait_s=0.05) as server:
+            monkeypatch.setenv("TGBRIDGE_API_BASE", server.url)
+            with BotAPI(TOKEN, proxy=f"http://127.0.0.1:{proxy_port}", timeout_s=5.0) as api:
+                assert "proxy" not in api._options
+                me = api.get_me()
+                assert me["id"] == server.bot_id
+                assert proxy_connections == []
+
+                first_client = api._client
+                api._renew(first_client)
+                assert api._client is not first_client
+                assert api.renewals == 1
+                assert "proxy" not in api._options
+
+                me_after_renew = api.get_me()
+                assert me_after_renew["id"] == server.bot_id
+                assert len(server.calls_for("getMe")) == 2
+                assert proxy_connections == []
+
+            # A caller-supplied test transport still works when both override and proxy are set.
+            mock_server = Server(ok({"id": 77}))
+            with BotAPI(
+                TOKEN,
+                proxy=f"http://127.0.0.1:{proxy_port}",
+                transport=httpx.MockTransport(mock_server),
+            ) as mock_api:
+                assert mock_api.get_me() == {"id": 77}
+                assert str(mock_server.requests[0].url) == f"{server.url}/bot{TOKEN}/getMe"
+                assert proxy_connections == []
+    finally:
+        stop_listener.set()
+        proxy_sock.close()
+        listener_thread.join(timeout=2.0)
+
+
+def test_without_api_base_override_proxy_option_is_still_passed(monkeypatch):
+    seen: list[dict[str, Any]] = []
+
+    class RecordingClient:
+        def __init__(self, **kwargs: Any) -> None:
+            seen.append(dict(kwargs))
+            self.is_closed = False
+
+        def close(self) -> None:
+            self.is_closed = True
+
+    monkeypatch.setattr(telegram_api.httpx, "Client", RecordingClient)
+    monkeypatch.delenv("TGBRIDGE_API_BASE", raising=False)
+
+    with BotAPI(TOKEN, proxy="http://127.0.0.1:7897") as api:
+        api._renew(api._client)
+
+    assert len(seen) == 2
+    assert all(opts.get("proxy") == "http://127.0.0.1:7897" for opts in seen)
+    assert all(opts.get("trust_env") is False for opts in seen)

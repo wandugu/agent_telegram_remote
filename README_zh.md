@@ -4,7 +4,9 @@
 
 **agent-telegram** · 像接收微信一样接收 Claude 的通知
 
-版本：0.1.0 (2026-11-13)
+版本：0.1.1 (2026-12-06)
+
+[更新记录](CHANGELOG_zh.md)
 
 ![agent-telegram：Telegram 里的 Claude Code 权限卡片、Codex 回合结果和提问卡片](images/zh/hero.png)
 
@@ -134,14 +136,21 @@ uv sync
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install_task.ps1 -Action Install
+```
+
+Install 会在后台启动桥，设置登录时自动运行，并在桥响应后刷新已安装的 hooks。最后运行 `doctor --push` 检查配置并发送一条静默测试消息。
+
+如果使用 Claude Code，首次配置时还要安装 hooks。
+
+```powershell
 .\.venv\Scripts\python.exe -m agent_telegram hooks install
 ```
 
-任务会隐藏启动桥，并在登录时自动运行。只用 Codex 可跳过 `hooks install`。它向 `~/.claude/settings.json` 添加 hooks，先备份到 `~/.claude/backups`，保留其他设置。要求桥已运行；Claude Code 自动重新加载。以后升级时，如已安装的 hook 格式变化，桥启动时会自动更新。
+这个命令要求桥已经运行。添加 hooks 前会先把 `~/.claude/settings.json` 备份到 `~/.claude/backups`，并保留其他设置。Claude Code 会自动重新加载。
 
 在群里发 `/list`，每台 bot 都应回复。需要新建 Claude 会话或续上已关闭会话时，先在本机运行 `claude`，执行 `/login`。
 
-**移动目录或解压新版本后**，依次重新运行 `uv sync`、`install_task.ps1 -Action Install`、`hooks install`，因为 `.venv` 和 hooks 保存了绝对路径。Install 会等待待确认的发送、已执行的写操作和待发消息处理完；权限审批卡片不阻挡。持续忙碌时只更新任务、不重启桥，空闲后再运行 Install。
+**移动目录或解压新版本后**，在新目录运行 `uv sync`，再运行 `install_task.ps1 -Action Install`。计划任务路径和已安装的 hooks 会自动更新。如果桥一直在处理发送或其他写入，Install 会更新计划任务并让桥继续运行。等空闲后再运行一次 Install。
 
 ## 三、日常使用
 
@@ -154,7 +163,7 @@ powershell -ExecutionPolicy Bypass -File .\install_task.ps1 -Action Install
 - Claude 权限卡片和电脑对话框同时可用，先回答者生效。**✅ 允许** 仅本次；**⛔ 拒绝**；**💻 交给电脑处理** 关闭卡片，转到本机决定。**⚡ 全部允许（本会话）** 需二次确认，12 小时失效。`/ask`、**🔒 恢复逐条审批**、`/lock`、重启均可取消；每轮推送报告自动允许次数。
 - Codex 命令和文件审批卡片有 **✅ 允许**、**⛔ 拒绝**、**💻 交给电脑**，只在审批策略不是 `never` 的对话里出现。
 - 在电脑前卡片静音，离开后再响一次；本机处理后标记为已在电脑处理。最多等六小时。你在电脑前时，子代理请求直接交给电脑；这类对话框要等桥响应后才出现。
-- `/new@你的bot`：按引导新建 Codex/Claude 会话。General 里直接发 `/new`，每台机器提供选择按钮。
+- `/new@你的bot`：开启 `new` 权限后，可引导新建 Codex/Claude 会话。在通用话题发 `/new`，已开启此权限的电脑会给出选择按钮。
 - `/lock`：锁定所有机器写操作。`/unlock@你的bot`：确认后解锁该机器。
 
 其他本机 CLI 命令（示例文件路径按需替换）：
@@ -181,8 +190,28 @@ powershell -ExecutionPolicy Bypass -File .\install_task.ps1 -Action Install
 - 审批卡片只遮已知密钥/token 格式，不隐藏危险命令参数。有遮挡或内容过长时，先 **查看全文** 才显示 **允许**。
 - 全部允许仅在内存中、只对单会话有效，需点两次；12 小时、`/ask`、`/lock`、安全锁定、重启都会取消。每次自动允许都记入审计日志。
 - Telegram 发起的后台 Claude 默认最高 `acceptEdits`；沿用 bypass 需显式启用 `claude_remote_bypass_allowed`。
-- bot token 由 DPAPI 加密；状态目录仅当前账号和 SYSTEM 可访问。
-- hooks 只联系本机 `127.0.0.1`。缺 token、未绑定或端口占用导致启动失败时，桥移除全部自身 hooks。剩余风险：崩溃后到任务重启桥之前端口空闲，通常不超过一分钟。
+- bot token 由 DPAPI 加密。桥会尝试将状态目录的访问权限限制为当前账号和 SYSTEM，失败时会保留继承的权限。自定义 `AGENT_TG_VAR_DIR` 时请使用私有目录。
+- hooks 只联系本机 `127.0.0.1`。安装脚本和 `doctor` 根据监听程序自报的 `/status` 识别桥，其他本机程序占用 hook 端口后可以冒充桥。启动清理按 hook 格式判断归属。每个 Windows 账号只安装一份，以免两份安装移除彼此的 hooks。
+- 桥会尝试把后台 Claude 进程加入 Windows Job Object。分配失败时任务仍会启动，停止任务后子进程可能继续运行。
+- [安全说明和漏洞报告方式](SECURITY_zh.md)。
+
+## 权限
+
+| 权限 | 在 Telegram 可执行的操作 | 独立发行版默认值 |
+|---|---|---|
+| `answer` | 回答问题、处理 Claude 计划 | 开启 |
+| `approve` | 审批工具请求 | 开启 |
+| `send` | 发送指令或让 Codex 执行计划 | 开启 |
+| `stop` | 停止 Claude 当前的工作 | 开启 |
+| `new` | 新建会话 | 关闭 |
+
+在命令里写明这台电脑允许的全部操作。
+
+```powershell
+.\.venv\Scripts\python.exe -m agent_telegram config set remote_actions "answer,approve,send,stop"
+```
+
+修改立即生效。详见[远程写入权限](SECURITY_zh.md#远程写入权限)。
 
 ## 配置
 
@@ -202,7 +231,7 @@ powershell -ExecutionPolicy Bypass -File .\install_task.ps1 -Action Install
 powershell -ExecutionPolicy Bypass -File .\install_task.ps1 -Action Install
 ```
 
-`config set KEY VALUE` 校验输入，`config unset KEY` 恢复默认。布尔值可用 `true`/`false`，列表使用 JSON。`lang en|zh` 保存本机语言。本机修改配置或语言后，执行最后的 Install 命令重启；运行中的桥可通过 Telegram `/lang` 切语言。只启用自己需要的读取器。
+`config set KEY VALUE` 校验输入，`config unset KEY` 恢复默认。布尔值可用 `true`/`false`，列表使用 JSON。`lang en|zh` 保存本机语言。修改其他本机配置后，运行 Install 使其生效。桥运行时，可通过 Telegram 的 `/lang` 切换语言。只启用自己需要的读取器。
 
 | 键 | 默认 | 说明 |
 |---|---|---|
@@ -234,11 +263,15 @@ powershell -ExecutionPolicy Bypass -File .\install_task.ps1 -Action Install
 | `claude_max_headless` | 2 | 最多同时运行的后台 Claude 数 |
 | `hook_port` | 8767 | 本地 hook 端口；修改后重启并重装 hooks |
 
-`config show` 还列出其他参数及实际默认值。绑定字段由 `bind` 管理，不能用 `config set` 修改。
+`config show` 还列出其他参数及实际默认值，显示代理地址时会隐藏用户名和密码。绑定字段由 `bind` 管理，不能用 `config set` 修改。
 
 ## 排查
 
+先运行 `doctor`。Check 会运行 `doctor --push`，同时尝试向绑定群发送一条静默测试消息。
+
 ```powershell
+.\.venv\Scripts\python.exe -m agent_telegram doctor
+powershell -ExecutionPolicy Bypass -File .\install_task.ps1 -Action Check
 .\.venv\Scripts\python.exe -m agent_telegram status
 powershell -ExecutionPolicy Bypass -File .\install_task.ps1 -Action Status
 ```
@@ -255,11 +288,11 @@ powershell -ExecutionPolicy Bypass -File .\install_task.ps1 -Action Status
 
 ## 卸载
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\install_task.ps1 -Action Remove
-```
-
-先移除 hooks 再删除任务。token、配置、状态和日志留在 `%LOCALAPPDATA%\agent-telegram`，不再需要可自行删除该目录。
+1. 运行 `powershell -ExecutionPolicy Bypass -File .\install_task.ps1 -Action Remove -Purge`。脚本先移除 hooks，再停止并删除计划任务。Purge 要求状态目录内有 `tgbridge` 子目录，允许使用其中自定义的日志子目录。提示时输入 `y` 后，脚本会先尝试取得桥的运行锁。只要运行中的桥使用同一个日志目录，即使端口不同，也会拒绝删除。请先停止手动启动的桥。状态目录之外的日志和锁文件都会保留。只用 `-Action Remove` 会保留该目录。
+2. 在 @BotFather 发送 `/revoke` 撤销 token，或删除 bot。
+3. 从群里移除 bot。
+4. 检查 `~/.claude/settings.json` 是否还有 agent-telegram 或 tgbridge 的 hooks。
+5. 删除程序目录。
 
 ## 测试
 
@@ -267,7 +300,25 @@ powershell -ExecutionPolicy Bypass -File .\install_task.ps1 -Action Remove
 uv run pytest
 ```
 
-默认排除连接真实应用的 live 测试。
+默认离线运行单元测试和进程测试。进程测试会启动实际的桥，连接本机模拟的 Telegram 服务。
+
+如需测试真实 Telegram 连通性，请单独创建测试 bot 和测试群。将 `AGENT_TG_VAR_DIR` 设为单独的测试状态目录，并选一个空闲的 hook 端口，这样日常用的桥运行时也可以执行 `bind`。将 `bind` 显示的测试群数字 ID 填入 `TGBRIDGE_LIVE_CHAT_ID`。运行 pytest 前先恢复日常使用的状态目录设置，测试会用它做核对。
+
+```powershell
+$savedStateDir = $env:AGENT_TG_VAR_DIR
+$env:AGENT_TG_VAR_DIR = 'C:\path\to\test-state'
+uv run python -m agent_telegram config set hook_port 18767
+uv run python -m agent_telegram set-token
+uv run python -m agent_telegram bind
+$env:TGBRIDGE_LIVE_VAR_DIR = $env:AGENT_TG_VAR_DIR
+$env:AGENT_TG_VAR_DIR = $savedStateDir
+# 换成 bind 显示的测试群 ID。
+$env:TGBRIDGE_LIVE_CHAT_ID = '-1001234567890'
+uv run pytest -m live -k live_telegram
+Remove-Item Env:TGBRIDGE_LIVE_VAR_DIR, Env:TGBRIDGE_LIVE_CHAT_ID
+```
+
+测试会拒绝使用默认状态目录、实际使用的生产状态目录或生产群。
 
 `images/`（英文）和 `images/zh/`（中文）里的图片可在介绍本项目时按下方许可证使用。
 

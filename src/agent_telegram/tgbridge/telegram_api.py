@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 import posixpath
 import re
 import threading
@@ -23,6 +24,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -31,7 +33,11 @@ from agent_telegram.i18n import tr
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
+log = logging.getLogger(__name__)
+
 API_BASE = "https://api.telegram.org"
+API_BASE_ENV = "TGBRIDGE_API_BASE"
+_LOOPBACK_API_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 MAX_RETRY_AFTER_S = 60.0
 MAX_429_RETRIES = 3
 DEFAULT_RETRY_AFTER_S = 3.0  # a 429 without parameters.retry_after
@@ -65,7 +71,10 @@ RATE_LIMITED_METHODS = frozenset(
 _METHOD_RE = re.compile(r"^[A-Za-z]{1,64}$")
 _TOKEN_SHAPE_RE = re.compile(r"^\d+:[A-Za-z0-9_-]+$")
 _TOKEN_TEXT_RE = re.compile(r"\d{6,12}:[A-Za-z0-9_-]{30,}")
-_API_URL_RE = re.compile(r"https?://api\.telegram\.org/\S*", re.IGNORECASE)
+_API_URL_RE = re.compile(
+    r"https?://(?:(api\.telegram\.org)/\S*|((?:127\.0\.0\.1|\[::1\]|localhost):\d+)/(?:file/)?bot\S*)",
+    re.IGNORECASE,
+)
 
 # Errors that only say "nothing to do"; the helpers named below return None for them.
 _NOT_MODIFIED = ("message is not modified",)
@@ -123,15 +132,60 @@ class Conflict(TelegramError):
 def _scrub(text: str, token: str) -> str:
     """Remove the bot token and any Bot API URL from text meant for errors or logs."""
 
+    mark = tr('‹redacted›')
     if token:
-        text = text.replace(token, tr('‹redacted›'))
+        text = text.replace(token, mark)
         bot_id, _, secret = token.partition(":")
         # Percent-encoded colon (either case), then the secret half on its own.
-        text = re.sub(re.escape(bot_id) + "%3a" + re.escape(secret), tr('‹redacted›'), text, flags=re.IGNORECASE)
+        text = re.sub(re.escape(bot_id) + "%3a" + re.escape(secret), mark, text, flags=re.IGNORECASE)
         if len(secret) >= 16:
-            text = text.replace(secret, tr('‹redacted›'))
-    text = _API_URL_RE.sub("api.telegram.org/" + tr('‹redacted›'), text)
-    return _TOKEN_TEXT_RE.sub(tr('‹redacted›'), text)
+            text = text.replace(secret, mark)
+    text = _API_URL_RE.sub(lambda match: f"{match.group(1) or match.group(2)}/{mark}", text)
+    return _TOKEN_TEXT_RE.sub(mark, text)
+
+
+def _parse_loopback_api_base(raw: str) -> str | None:
+    """Return canonical ``http://<loopback>:<port>`` when ``raw`` is an allowed override, else None."""
+
+    if not raw or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return None
+    if "\\" in raw or "?" in raw or "#" in raw:
+        return None
+    try:
+        parts = urlsplit(raw)
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme != "http":
+        return None
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        return None
+    if parts.path or parts.query or parts.fragment:
+        return None
+    host = parts.hostname
+    if host not in _LOOPBACK_API_HOSTS:
+        return None
+    if port is None or not 1 <= port <= 65535:
+        return None
+    host_text = f"[{host}]" if host == "::1" else host
+    if parts.netloc.lower() != f"{host_text}:{port}":
+        return None
+    return f"http://{host_text}:{port}"
+
+
+def resolve_api_base() -> str:
+    """Resolve the Bot API base URL from ``TGBRIDGE_API_BASE`` (loopback-only) or ``API_BASE``."""
+
+    raw = (os.environ.get(API_BASE_ENV) or "").strip()
+    if not raw:
+        return API_BASE
+    parsed = _parse_loopback_api_base(raw)
+    if parsed is not None:
+        return parsed
+    log.warning(
+        tr('Ignoring invalid TGBRIDGE_API_BASE override (only http://127.0.0.1:<port>, http://[::1]:<port> or http://localhost:<port> is allowed); using the default Telegram API.')
+    )
+    return API_BASE
 
 
 def _matches(error: TelegramError, needles: tuple[str, ...]) -> bool:
@@ -278,6 +332,7 @@ class BotAPI:
         if not _TOKEN_SHAPE_RE.fullmatch(token):
             raise ValueError(tr('Invalid bot token format (expected <digits>:<alphanumeric>)'))
         self._token = token
+        self._api_base = resolve_api_base()
         self.timeout_s = timeout_s
         self._sleep = sleep
         self._clock = clock
@@ -288,7 +343,9 @@ class BotAPI:
         if transport is not None:
             # A proxy would mount its own transport over ``transport`` (tests pass a MockTransport).
             options["transport"] = transport
-        else:
+        elif self._api_base == API_BASE:
+            # An accepted loopback TGBRIDGE_API_BASE must always connect directly so a configured
+            # remote proxy never receives plaintext http://.../bot<token>/method URLs (also after _renew).
             options["proxy"] = proxy or None
         self._options = options
         self._client_lock = threading.Lock()
@@ -340,7 +397,7 @@ class BotAPI:
         return cls(_scrub(description, self._token), code=code, retry_after=retry_after, method=method)
 
     def _url(self, method: str) -> str:
-        return f"{API_BASE}/bot{self._token}/{method}"
+        return f"{self._api_base}/bot{self._token}/{method}"
 
     def _post(self, method: str, params: dict[str, Any], files: dict | None, timeout: httpx.Timeout) -> httpx.Response:
         # The URL is built inline (never a local of this frame) so tracebacks that show

@@ -22,6 +22,8 @@ from agent_telegram.tgbridge.model import PI, Event, SessionView, TurnEvent
 
 log = logging.getLogger(__name__)
 REMEMBERED = 2000
+_META_CACHE_LOCK = threading.Lock()
+_META_CACHE: dict[str, tuple[tuple[int, int], PiSessionMeta]] = {}
 
 
 def default_home(cfg: Any = None) -> Path:
@@ -172,12 +174,24 @@ def list_sessions(home: Path, since: float = float("-inf")) -> list[PiSessionMet
                 try:
                     if not entry.is_file():
                         continue
-                    mtime = entry.stat().st_mtime
+                    st = entry.stat()
                 except OSError:
                     continue
-                if mtime < since:
+                if st.st_mtime < since:
                     continue
-                meta = _inspect_header_and_title(Path(entry.path), mtime)
+                key = entry.path.casefold()
+                sig = (st.st_mtime_ns, st.st_size)
+                with _META_CACHE_LOCK:
+                    cached = _META_CACHE.get(key)
+                if cached is not None and cached[0] == sig:
+                    meta: PiSessionMeta | None = cached[1]
+                else:
+                    meta = _inspect_header_and_title(Path(entry.path), st.st_mtime)
+                    if meta is not None:
+                        with _META_CACHE_LOCK:
+                            if len(_META_CACHE) > 4096:
+                                _META_CACHE.clear()
+                            _META_CACHE[key] = (sig, meta)
                 if meta is None:
                     continue
                 prev = by_id.get(meta.session_id)

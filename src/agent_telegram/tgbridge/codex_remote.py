@@ -371,7 +371,7 @@ class RemoteCodex:
             data = self._call("read_thread", {"threadId": thread.id, "hostId": thread.host_id, "turnLimit": CHECK_TURNS})
         except Exception as exc:  # noqa: BLE001 - one thread failing must not stop the others
             self.last_error = f"{host_alias(thread.host_id)}: {type(exc).__name__}: {exc}"
-            log.warning(tr('Failed to read remote Codex conversation (%s): %s'), host_alias(thread.host_id), exc)
+            log.warning(tr('Failed to read remote Codex conversation (%s): %s'), host_alias(thread.host_id), type(exc).__name__)
             return None
         turns = [summarize_turn(turn) for turn in _newest_first(data)]
         events: list[Event] = []

@@ -28,6 +28,9 @@ log = logging.getLogger(__name__)
 REMEMBERED = 2000
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 _DECOMPRESS_CACHE: dict[str, tuple[tuple[int, int], bytes]] = {}
+_WORKSPACE_CACHE: dict[str, tuple[tuple[int, int], dict[str, str]]] = {}
+_PROJCACHE_FILE_CACHE: dict[str, tuple[tuple[int, int], tuple[str, dict[str, Any]]]] = {}
+_META_CACHE: dict[str, tuple[tuple[Any, ...], DshSessionMeta]] = {}
 _CACHE_LOCK = threading.Lock()
 
 
@@ -150,19 +153,31 @@ class DshSessionMeta:
 
 def _workspace_map(home: Path) -> dict[str, str]:
     ws_path = home / "storages" / "workspace.json"
-    if not ws_path.is_file():
+    try:
+        st = ws_path.stat()
+    except OSError:
         return {}
+    key = str(ws_path).casefold()
+    sig = (st.st_mtime_ns, st.st_size)
+    with _CACHE_LOCK:
+        cached = _WORKSPACE_CACHE.get(key)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
     try:
         payload = json.loads(ws_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     result: dict[str, str] = {}
     if isinstance(payload, dict):
-        for key, val in payload.items():
+        for k, val in payload.items():
             if isinstance(val, str):
-                result[str(key)] = val
+                result[str(k)] = val
             elif isinstance(val, dict) and isinstance(val.get("path") or val.get("cwd"), str):
-                result[str(key)] = str(val.get("path") or val.get("cwd"))
+                result[str(k)] = str(val.get("path") or val.get("cwd"))
+    with _CACHE_LOCK:
+        if len(_WORKSPACE_CACHE) > 64:
+            _WORKSPACE_CACHE.clear()
+        _WORKSPACE_CACHE[key] = (sig, result)
     return result
 
 
@@ -179,6 +194,19 @@ def _projcache_map(home: Path) -> dict[str, dict[str, Any]]:
         if not entry.name.endswith(".json"):
             continue
         try:
+            st = entry.stat()
+        except OSError:
+            continue
+        fkey = entry.path.casefold()
+        sig = (st.st_mtime_ns, st.st_size)
+        with _CACHE_LOCK:
+            cached = _PROJCACHE_FILE_CACHE.get(fkey)
+        if cached is not None and cached[0] == sig:
+            sid, data = cached[1]
+            if sid:
+                result[sid] = data
+            continue
+        try:
             data = json.loads(Path(entry.path).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
@@ -186,6 +214,10 @@ def _projcache_map(home: Path) -> dict[str, dict[str, Any]]:
             sid = str(data.get("sessionId") or data.get("id") or Path(entry.name).stem)
             if sid:
                 result[sid] = data
+                with _CACHE_LOCK:
+                    if len(_PROJCACHE_FILE_CACHE) > 4096:
+                        _PROJCACHE_FILE_CACHE.clear()
+                    _PROJCACHE_FILE_CACHE[fkey] = (sig, (sid, data))
     return result
 
 
@@ -248,9 +280,7 @@ def list_sessions(home: Path, since: float = float("-inf")) -> list[DshSessionMe
     sessions_root = home / "sessions"
     if not sessions_root.is_dir():
         return []
-    projcache = _projcache_map(home)
-    ws_map = _workspace_map(home)
-    by_id: dict[str, DshSessionMeta] = {}
+    candidates: list[tuple[Path, os.stat_result]] = []
     try:
         slug_dirs = [entry for entry in os.scandir(sessions_root) if entry.is_dir()]
     except OSError:
@@ -263,24 +293,47 @@ def list_sessions(home: Path, since: float = float("-inf")) -> list[DshSessionMe
         for sdir in session_dirs:
             sdir_path = Path(sdir.path)
             transcript = sdir_path / "session.v4.jsonl.zstd"
-            if not transcript.is_file():
-                alt = sdir_path / "session.v4.jsonl"
-                if alt.is_file():
-                    transcript = alt
-                else:
-                    continue
             try:
-                mtime = transcript.stat().st_mtime
+                st = transcript.stat()
             except OSError:
+                transcript = sdir_path / "session.v4.jsonl"
+                try:
+                    st = transcript.stat()
+                except OSError:
+                    continue
+            if st.st_mtime < since:
                 continue
-            if mtime < since:
-                continue
-            meta = _inspect_transcript(transcript, mtime, projcache, ws_map)
+            candidates.append((transcript, st))
+    if not candidates:
+        return []
+    projcache = _projcache_map(home)
+    ws_map = _workspace_map(home)
+    by_id: dict[str, DshSessionMeta] = {}
+    for transcript, st in candidates:
+        sid_hint = transcript.parent.name
+        cached_proj = projcache.get(sid_hint) or projcache.get(sid_hint.removeprefix("session-")) or {}
+        proj_sig = (
+            str(cached_proj.get("workspacePath") or cached_proj.get("cwd") or ""),
+            str(cached_proj.get("title") or "").strip(),
+            ws_map.get(transcript.parent.parent.name) or "",
+        )
+        mkey = str(transcript).casefold()
+        msig = (st.st_mtime_ns, st.st_size, proj_sig)
+        with _CACHE_LOCK:
+            cached_meta = _META_CACHE.get(mkey)
+        if cached_meta is not None and cached_meta[0] == msig:
+            meta = cached_meta[1]
+        else:
+            meta = _inspect_transcript(transcript, st.st_mtime, projcache, ws_map)
             if meta is None:
                 continue
-            prev = by_id.get(meta.session_id)
-            if prev is None or meta.last_modified > prev.last_modified:
-                by_id[meta.session_id] = meta
+            with _CACHE_LOCK:
+                if len(_META_CACHE) > 4096:
+                    _META_CACHE.clear()
+                _META_CACHE[mkey] = (msig, meta)
+        prev = by_id.get(meta.session_id)
+        if prev is None or meta.last_modified > prev.last_modified:
+            by_id[meta.session_id] = meta
     return sorted(by_id.values(), key=lambda item: item.last_modified, reverse=True)
 
 

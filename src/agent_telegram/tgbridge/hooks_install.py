@@ -55,6 +55,36 @@ Settings = dict[str, Any]
 Transform = Callable[[Settings], Settings]
 
 
+def _strip_verbatim(path: str) -> str:
+    if path.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path[8:]
+    if path.startswith("\\\\?\\"):
+        return path[4:]
+    return path
+
+
+def _norm_path_text(path: str | os.PathLike[str]) -> str:
+    text = os.fspath(path).strip()
+    if not text:
+        return ""
+    return os.path.normcase(os.path.normpath(_strip_verbatim(text)))
+
+
+def same_path(left: str | os.PathLike[str], right: str | os.PathLike[str]) -> bool:
+    """Compare two filesystem paths: os.path.samefile when both exist, else normcase/normpath."""
+
+    a = os.fspath(left).strip()
+    b = os.fspath(right).strip()
+    if not a or not b:
+        return False
+    try:
+        if os.path.exists(a) and os.path.exists(b):
+            return os.path.samefile(a, b)
+    except (OSError, ValueError):
+        pass
+    return _norm_path_text(a) == _norm_path_text(b)
+
+
 def default_pythonw() -> Path:
     """The windowless interpreter next to sys.executable (the venv's pythonw.exe) when present."""
 
@@ -405,13 +435,44 @@ def _check_install_args(pythonw: Path, port: int, token: str) -> None:
         raise ValueError(tr("Cannot find the hook's Python interpreter: {v0}", v0=pythonw))
 
 
-def install(*, claude_home: Path, pythonw: Path, port: int, token: str, include_http: bool = True) -> bool:
-    """Add (or refresh) our hooks; False when settings.json already has exactly these hooks."""
+def _has_our_http_hooks(settings: Settings) -> bool:
+    return any(
+        is_ours(hook) and (event in HTTP_EVENTS or hook.get("type") == "http")
+        for event, hook in _iter_hooks(settings)
+    )
+
+
+def install(
+    *,
+    claude_home: Path,
+    pythonw: Path,
+    port: int,
+    token: str,
+    include_http: bool | None = True,
+) -> bool:
+    """Add (or refresh) our hooks; False when settings.json already has exactly these hooks.
+
+    When ``include_http`` is ``None``, the shape (command-only vs. command + HTTP hooks) is
+    decided inside the ``apply`` transform from the snapshot actually being transformed, so
+    HTTP hooks added concurrently between an earlier read and the write are preserved.
+    """
 
     _check_install_args(pythonw, port, token)
-    ours = build_hooks(pythonw=pythonw, port=port, token=token, include_http=include_http)
-    return apply(settings_path(claude_home), lambda settings: merge(settings, ours),
-                 backup_dir=claude_home / "backups")
+    if include_http is None:
+        def transform(settings: Settings) -> Settings:
+            ours = build_hooks(
+                pythonw=pythonw,
+                port=port,
+                token=token,
+                include_http=_has_our_http_hooks(settings),
+            )
+            return merge(settings, ours)
+    else:
+        ours = build_hooks(pythonw=pythonw, port=port, token=token, include_http=bool(include_http))
+
+        def transform(settings: Settings) -> Settings:
+            return merge(settings, ours)
+    return apply(settings_path(claude_home), transform, backup_dir=claude_home / "backups")
 
 
 def remove(*, claude_home: Path) -> bool:

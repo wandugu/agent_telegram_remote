@@ -266,6 +266,20 @@ def run_codex_send(
     rollout = info.rollout
     offset = rollout.stat().st_size if rollout and rollout.is_file() else 0
 
+    remote_action = params.get("remote_action")
+    if remote_action:
+        from agent_telegram.tgbridge.config import RemoteActionsPolicy, config_path
+        from agent_telegram.tgbridge.state import writes_locked
+
+        action_name = str(remote_action)
+        if action_name not in RemoteActionsPolicy(config_path()).current():
+            raise JobFailure(
+                tr('Remote action {action} is disabled in config.json; message was not sent.', action=action_name),
+                reason="remote_action_disabled",
+                remote_action=action_name,
+            )
+        if writes_locked():
+            raise JobFailure(tr('Telegram writes are locked; message was not sent.'), reason="remote_writes_locked")
     ctx.phase("sending", thread_id=info.id, thread_name=info.name, model=model, thinking=thinking)
     if raw:
         delivery = send(info.id, text, model=None, thinking=None, navigate=False)

@@ -20,6 +20,7 @@ import socket
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ from agent_telegram.outputs import _rename_no_clobber, atomic_write_bytes, atomi
 
 DEFAULT_PROXY = "http://127.0.0.1:7897"
 TOKEN_RE = re.compile(r"^\d{6,12}:[A-Za-z0-9_-]{30,64}$")
+REMOTE_ACTIONS = ("answer", "approve", "send", "stop", "new")
 
 BOT_TOKEN_FILE = "bot_token.dpapi"
 HOOK_TOKEN_FILE = "hook_token.txt"
@@ -206,6 +208,144 @@ def _proxy_ok(value: str | None) -> bool:
     return parts.scheme.lower() in _PROXY_SCHEMES and bool(parts.hostname)
 
 
+def normalize_remote_actions(value: list[str]) -> list[str] | None:
+    """Validate and normalize remote_actions to canonical order without duplicates; None if unknown."""
+
+    if any(item not in REMOTE_ACTIONS for item in value):
+        return None
+    present = set(value)
+    return [action for action in REMOTE_ACTIONS if action in present]
+
+
+class RemoteActionsPolicy:
+    """Live reader for ``remote_actions`` in config.json, cached by file stat.
+
+    Re-reads only ``remote_actions`` when ``(mtime_ns, size, ino)`` changes:
+    - valid JSON object with ``remote_actions`` absent -> distribution default;
+    - valid list -> normalized list in canonical order;
+    - missing file, invalid value, unreadable file, or JSON error -> fail closed (``[]``) with
+      at most one warning logged per change.
+    """
+
+    def __init__(
+        self,
+        path: Path | None = None,
+        *,
+        log: Callable[[str, str], None] | None = None,
+    ) -> None:
+        self.path = Path(path) if path is not None else config_path()
+        self._log = log
+        self._lock = threading.Lock()
+        self._stamp: tuple[Any, ...] | None = None
+        self._cached: list[str] | None = None  # None means absent -> distribution default
+        self._last_warn_key: tuple[Any, ...] | None = None
+
+    def set_log(self, log: Callable[[str, str], None] | None) -> None:
+        with self._lock:
+            self._log = log
+
+    def __call__(self) -> list[str]:
+        return self.current()
+
+    def _warn(self, key: tuple[Any, ...], text: str) -> None:
+        if self._last_warn_key == key:
+            return
+        self._last_warn_key = key
+        if self._log is not None:
+            self._log(text, "WARNING")
+
+    def current(self) -> list[str]:
+        with self._lock:
+            try:
+                st = self.path.stat()
+            except FileNotFoundError:
+                self._stamp = ("missing",)
+                self._cached = []
+                self._warn(
+                    ("missing",),
+                    tr('config.json is missing; all remote actions are disabled until it is restored'),
+                )
+                return []
+            except OSError as exc:
+                self._stamp = None
+                self._cached = []
+                self._warn(
+                    ("stat_error", type(exc).__name__),
+                    tr('Failed to read {v0} for remote_actions ({v1}); all remote actions are disabled until fixed',
+                       v0=self.path.name, v1=type(exc).__name__),
+                )
+                return []
+
+            stamp: tuple[Any, ...] = ("file", st.st_mtime_ns, st.st_size, getattr(st, "st_ino", 0))
+            if self._stamp == stamp:
+                return list(distribution.REMOTE_ACTIONS) if self._cached is None else list(self._cached)
+
+            try:
+                raw = _read_bytes(self.path)
+            except OSError as exc:
+                self._stamp = None
+                self._cached = []
+                self._warn(
+                    ("read_error", type(exc).__name__, stamp),
+                    tr('Failed to read {v0} for remote_actions ({v1}); all remote actions are disabled until fixed',
+                       v0=self.path.name, v1=type(exc).__name__),
+                )
+                return []
+
+            if raw is None:
+                self._stamp = ("missing",)
+                self._cached = []
+                self._warn(
+                    ("missing",),
+                    tr('config.json is missing; all remote actions are disabled until it is restored'),
+                )
+                return []
+
+            data = _parse_config(raw)
+            if data is None:
+                self._stamp = stamp
+                self._cached = []
+                self._warn(
+                    ("corrupt", stamp),
+                    tr('{v0} is not a valid JSON object; all remote actions are disabled until fixed',
+                       v0=self.path.name),
+                )
+                return []
+
+            if "remote_actions" not in data:
+                self._stamp = stamp
+                self._cached = None
+                self._last_warn_key = None
+                return list(distribution.REMOTE_ACTIONS)
+
+            value = data["remote_actions"]
+            if not _type_ok("list[str]", value):
+                self._stamp = stamp
+                self._cached = []
+                self._warn(
+                    ("bad_type", stamp),
+                    tr('config.json remote_actions must be {v0}; all remote actions are disabled until fixed',
+                       v0=_translated_type_names()["list[str]"]),
+                )
+                return []
+
+            normalized = normalize_remote_actions(value)
+            if normalized is None:
+                self._stamp = stamp
+                self._cached = []
+                self._warn(
+                    ("bad_value", stamp),
+                    tr('config.json remote_actions may only contain {v0}; all remote actions are disabled until fixed',
+                       v0=', '.join(REMOTE_ACTIONS)),
+                )
+                return []
+
+            self._stamp = stamp
+            self._cached = normalized
+            self._last_warn_key = None
+            return list(normalized)
+
+
 @dataclass
 class Config:
     language: str = ""  # Empty means the distribution's default language.
@@ -251,6 +391,8 @@ class Config:
     dsh_home: str = ""
     # Bots expected in the group (one per machine); more members than owners + bots lock writes.
     expected_bots: int = 2
+    # Remote writes allowed from Telegram (subset of REMOTE_ACTIONS).
+    remote_actions: list[str] = field(default_factory=lambda: list(distribution.REMOTE_ACTIONS))
     # /new claude may only use these dirs (and their direct children).
     roots: list[str] = field(default_factory=lambda: [str(Path.home())])
     # cwd prefixes whose content is never pushed (metadata only).
@@ -292,7 +434,24 @@ class Config:
                     self.warnings.append(tr('Unknown configuration key {v0} in config.json; ignored', v0=name))
                 continue
             kind = str(item.type)
-            if not _type_ok(kind, value):
+            if name == "remote_actions":
+                if not _type_ok(kind, value):
+                    self.remote_actions = []
+                    self.warnings.append(
+                        tr('config.json remote_actions must be {v0}; all remote actions are disabled until fixed',
+                           v0=_translated_type_names()[kind])
+                    )
+                    continue
+                normalized = normalize_remote_actions(value)
+                if normalized is None:
+                    self.remote_actions = []
+                    self.warnings.append(
+                        tr('config.json remote_actions may only contain {v0}; all remote actions are disabled until fixed',
+                           v0=', '.join(REMOTE_ACTIONS))
+                    )
+                    continue
+                value = normalized
+            elif not _type_ok(kind, value):
                 self.warnings.append(tr('config.json field {v0} must be {v1}; using the default', v0=name, v1=_translated_type_names()[kind]))
                 continue
             if name == "language" and value != "":
@@ -351,6 +510,22 @@ def _keep_damaged_config(path: Path) -> None:
 
 
 # --- proxy -------------------------------------------------------------------------------
+
+
+def public_url(url: str | None) -> str:
+    """Display only the URL origin. Keep credentials and other URL parts private."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+        port = parts.port
+    except ValueError:
+        return tr('‹redacted›')
+    if not parts.scheme or not parts.hostname:
+        return tr('‹redacted›')
+    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    return f"{parts.scheme}://{host}:{port}" if port is not None else f"{parts.scheme}://{host}"
 
 
 def proxy_listening(url: str, timeout: float = 0.5) -> bool:

@@ -4,7 +4,9 @@
 
 **agent-telegram** · Get Claude's notifications like any Telegram message.
 
-Version: 0.1.0 (2026-11-13)
+Version: 0.1.1 (2026-12-06)
+
+[Changelog](CHANGELOG.md)
 
 ![agent-telegram: a Claude Code permission card, a Codex turn result and a question card in Telegram](images/hero.png)
 
@@ -130,18 +132,25 @@ uv sync
 .\.venv\Scripts\python.exe -m agent_telegram bind
 ```
 
-`uv sync` creates `.venv` and installs dependencies. `set-token` accepts a hidden token and encrypts it with Windows DPAPI. `bind` displays a six-digit code: send `/bind@yourbot 123456` in the group, check the group name and account on your computer, then enter `y`. Only the account sending that command enters the allowlist.
+`uv sync` creates `.venv` and installs dependencies. `set-token` accepts a hidden token and encrypts it with Windows DPAPI. `bind` displays a six-digit code. Send the command it shows in the group, check the group and account on your computer, then enter `y`. Only the account sending that command enters the allowlist.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install_task.ps1 -Action Install
+```
+
+Install starts the bridge in the background, sets it to run at logon, and refreshes existing hooks when the bridge responds. It runs `doctor --push` at the end to check the setup and send a silent test message.
+
+If you use Claude Code, install its hooks on the first setup.
+
+```powershell
 .\.venv\Scripts\python.exe -m agent_telegram hooks install
 ```
 
-The task starts the bridge hidden and runs it at logon. Skip `hooks install` for Codex-only use. It adds hooks to `~/.claude/settings.json`, first backing up to `~/.claude/backups` and preserving other settings. The bridge must be running; Claude Code reloads automatically. On upgrades, the bridge updates installed hook formats at startup if needed.
+This command needs a running bridge. It backs up `~/.claude/settings.json` to `~/.claude/backups` before adding hooks and preserves other settings. Claude Code reloads them automatically.
 
 Send `/list` in the group; each computer's bot should respond. To create Claude conversations or resume closed ones, run `claude` locally and use `/login` first.
 
-**After moving the directory or unpacking a new version**, rerun `uv sync`, `install_task.ps1 -Action Install`, and `hooks install`, in that order: `.venv` and hooks retain absolute paths. Install waits for pending send confirmations, active writes, and outgoing messages; open approval cards do not block it. If the bridge stays busy, it updates the task without restarting; rerun Install when idle.
+**After moving the directory or unpacking a new version**, run `uv sync` and then `install_task.ps1 -Action Install` from the new directory. The task path and existing hooks update automatically. If the bridge stays busy with sends or other writes, Install updates the task and leaves the bridge running. Rerun Install when idle.
 
 ## 3. Daily use
 
@@ -154,7 +163,7 @@ Send `/list` in the group; each computer's bot should respond. To create Claude 
 - Claude permission cards coexist with the computer's dialog; the first answer wins. **✅ Allow** permits once; **⛔ Deny** refuses; **💻 Handle on the PC** closes the card for a local decision. **⚡ Allow all (this session)** needs a second confirmation and expires after 12 hours. `/ask`, **🔒 Restore individual approvals**, `/lock`, or restart clears it. Turn pushes report the automatic approval count.
 - Codex command and file approval cards offer **✅ Allow**, **⛔ Deny** and **💻 Hand over to PC**. They appear only for conversations whose approval policy is not `never`.
 - Cards are silent while you are present, and alert again when you leave. Local answers mark cards handled on the PC. Cards wait up to six hours. Subagent requests go directly to the computer while you are present; those dialogs appear after the bridge responds.
-- `/new@yourbot`: guided Codex/Claude creation. Plain `/new` in General makes each machine offer a selection button.
+- `/new@yourbot`: guided Codex/Claude creation when `new` is enabled. Plain `/new` in General offers a selection button on each enabled machine.
 - `/lock`: lock writes on all machines. `/unlock@yourbot`: unlock that machine after confirmation.
 
 Other local CLI commands (replace example file paths as needed):
@@ -181,8 +190,28 @@ Other local CLI commands (replace example file paths as needed):
 - Approval cards mask known secrets/token formats without hiding dangerous command arguments. If anything is masked or input is too long, **View full text** is required before **Allow** appears.
 - Allow-all is in-memory, per-session, and requires two taps. It ends after 12 hours, `/ask`, `/lock`, a security lock, or restart. Every automatic approval enters the audit log.
 - Telegram-started background Claude runs default to at most `acceptEdits`; bypass requires explicitly enabling `claude_remote_bypass_allowed`.
-- DPAPI encrypts the bot token; only your account and SYSTEM can access the state directory.
-- Hooks contact only local `127.0.0.1`. Startup failure (missing token/binding or an occupied port) removes all bridge hooks. Residual risk: after a crash, the port is vacant until the task restarts the bridge, normally within one minute.
+- DPAPI encrypts the bot token. The bridge tries to restrict the state directory to your account and SYSTEM. If that fails, inherited permissions remain. Use a private directory for a custom `AGENT_TG_VAR_DIR`.
+- Hooks contact only local `127.0.0.1`. The installer and `doctor` trust the listener's self-reported `/status`. Another local program on the hook port can impersonate the bridge. Startup cleanup matches hooks by shape, so use one installation per Windows account to keep two installs from removing each other's hooks.
+- The bridge tries to assign background Claude runs to a Windows Job Object. A run still starts if assignment fails, and child processes may survive a stop.
+- [Security details and vulnerability reporting](SECURITY.md).
+
+## Permissions
+
+| Action | Allows from Telegram | Standalone default |
+|---|---|---|
+| `answer` | Answer questions and decide on Claude plans | On |
+| `approve` | Decide on tool requests | On |
+| `send` | Send instructions or implement a Codex plan | On |
+| `stop` | Stop Claude work | On |
+| `new` | Start a conversation | Off |
+
+Save the full list of actions you want to allow on this computer.
+
+```powershell
+.\.venv\Scripts\python.exe -m agent_telegram config set remote_actions "answer,approve,send,stop"
+```
+
+Changes take effect immediately. See [Security](SECURITY.md#remote-write-permissions).
 
 ## Configuration
 
@@ -202,7 +231,7 @@ Other local CLI commands (replace example file paths as needed):
 powershell -ExecutionPolicy Bypass -File .\install_task.ps1 -Action Install
 ```
 
-`config set KEY VALUE` validates values; `config unset KEY` restores defaults. Booleans accept `true`/`false`; lists use JSON. `lang en|zh` saves this machine's language. Restart with the final Install command after local configuration/language changes. `/lang` changes language through Telegram while running. Enable only readers you want.
+`config set KEY VALUE` validates values; `config unset KEY` restores defaults. Booleans accept `true`/`false`; lists use JSON. `lang en|zh` saves this machine's language. Run Install to pick up other local configuration changes. `/lang` changes language through Telegram while running. Enable only readers you want.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -234,11 +263,15 @@ powershell -ExecutionPolicy Bypass -File .\install_task.ps1 -Action Install
 | `claude_max_headless` | 2 | Maximum simultaneous background Claude runs |
 | `hook_port` | 8767 | Local hook port; restart and reinstall hooks after changing |
 
-`config show` lists additional tunables and effective defaults. Binding fields are managed by `bind`, not `config set`.
+`config show` lists additional tunables and effective defaults and hides proxy usernames and passwords. Binding fields are managed by `bind`, not `config set`.
 
 ## Troubleshooting
 
+Start with `doctor`. The Check action runs `doctor --push`, which also tries to send a silent test message to the bound group.
+
 ```powershell
+.\.venv\Scripts\python.exe -m agent_telegram doctor
+powershell -ExecutionPolicy Bypass -File .\install_task.ps1 -Action Check
 .\.venv\Scripts\python.exe -m agent_telegram status
 powershell -ExecutionPolicy Bypass -File .\install_task.ps1 -Action Status
 ```
@@ -255,11 +288,11 @@ Logs: `%LOCALAPPDATA%\agent-telegram\logs\bridge.log` (readable), and `audit.jso
 
 ## Uninstall
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\install_task.ps1 -Action Remove
-```
-
-This removes hooks before deleting the task. Tokens, configuration, state, and logs remain in `%LOCALAPPDATA%\agent-telegram`; delete that directory yourself if no longer needed.
+1. Run `powershell -ExecutionPolicy Bypass -File .\install_task.ps1 -Action Remove -Purge`. It removes hooks, then stops and deletes the scheduled task. Purge requires a `tgbridge` subdirectory and allows a configured log subdirectory inside the state tree. After you type `y`, Purge takes the bridge's instance lock. A bridge using the same log directory blocks deletion even on a different port. Stop any bridge you started by hand first. Purge leaves external logs and their lock file in place. `-Action Remove` without `-Purge` keeps that directory.
+2. Revoke the token with `/revoke` at @BotFather or delete the bot.
+3. Remove the bot from the group.
+4. Check `~/.claude/settings.json` for any remaining agent-telegram or tgbridge hooks.
+5. Delete the program directory.
 
 ## Tests
 
@@ -267,7 +300,25 @@ This removes hooks before deleting the task. Tokens, configuration, state, and l
 uv run pytest
 ```
 
-Live tests are excluded by default.
+The default run is offline. It includes unit tests and process tests that start the real bridge against a local fake Telegram server.
+
+To opt in to the live Telegram smoke test, create a separate test bot and group. Set `AGENT_TG_VAR_DIR` to a separate state directory and choose an unused hook port so `bind` can run while your usual bridge is active. Use the numeric chat ID printed by `bind`. Restore your usual state directory setting before running pytest so the test can check against it.
+
+```powershell
+$savedStateDir = $env:AGENT_TG_VAR_DIR
+$env:AGENT_TG_VAR_DIR = 'C:\path\to\test-state'
+uv run python -m agent_telegram config set hook_port 18767
+uv run python -m agent_telegram set-token
+uv run python -m agent_telegram bind
+$env:TGBRIDGE_LIVE_VAR_DIR = $env:AGENT_TG_VAR_DIR
+$env:AGENT_TG_VAR_DIR = $savedStateDir
+# Replace with the test group ID printed by bind.
+$env:TGBRIDGE_LIVE_CHAT_ID = '-1001234567890'
+uv run pytest -m live -k live_telegram
+Remove-Item Env:TGBRIDGE_LIVE_VAR_DIR, Env:TGBRIDGE_LIVE_CHAT_ID
+```
+
+The smoke test refuses the default state directory, the effective production state directory and the production chat.
 
 The images in `images/` (English) and `images/zh/` (Chinese) may be reused when writing about the project, under the license below.
 

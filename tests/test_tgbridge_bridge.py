@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -12,7 +16,7 @@ from agent_telegram import codex_threads
 from agent_telegram.tgbridge import bridge as bridge_module
 from agent_telegram.tgbridge import codex_ipc, progress
 from agent_telegram.tgbridge.bridge import Bridge, BridgeLog, parse_command, topic_link
-from agent_telegram.tgbridge.config import Config
+from agent_telegram.tgbridge.config import Config, RemoteActionsPolicy, config_path
 from agent_telegram.tgbridge.model import (ANTIGRAVITY, CLAUDE, CODEX, ApprovalEvent, AttentionEvent, ProgressEvent, Question, QuestionEvent, Quota,
                                        QuotaWindow, SessionView, TurnEvent, session_key)
 from agent_telegram.tgbridge.state import BridgeState
@@ -122,6 +126,7 @@ class FakePresence:
 class FakeCodex:
     def __init__(self) -> None:
         self.sent: list[tuple[str, str, str, str]] = []
+        self.sent_remote_actions: list[str | None] = []
         self.busy_value: bool | None = False
         self.answered: list[tuple[str, str, dict[str, list[str]]]] = []
         self.answer_error: Exception | None = None
@@ -151,8 +156,10 @@ class FakeCodex:
     def busy(self, thread_id: str) -> bool | None:
         return self.busy_value
 
-    def submit_send(self, thread_id: str, text: str, *, nonce: str, if_busy: str = "wait") -> str:
+    def submit_send(self, thread_id: str, text: str, *, nonce: str, if_busy: str = "wait",
+                    remote_action: str | None = None) -> str:
         self.sent.append((thread_id, text, nonce, if_busy))
+        self.sent_remote_actions.append(remote_action)
         return "atg-261001-120000-codex-abcdef"
 
     def job(self, job_id: str) -> dict[str, Any]:
@@ -610,6 +617,24 @@ def test_busy_codex_offers_send_now(setup) -> None:
     assert codex.sent[0][3] == "send"
 
 
+def test_lock_during_codex_busy_probe_invalidates_unpublished_confirmation(setup, monkeypatch) -> None:
+    bridge, api, state, codex, *_ = setup
+    state.set_topic(session_key(CODEX, THREAD), 501, "t")
+
+    def lock_during_probe(_thread_id):
+        bridge._lock_writes("intruder")
+        return True
+
+    monkeypatch.setattr(codex, "busy", lock_during_probe)
+    bridge.handle_update({"message": _message("queued request", thread_id=501)})
+    assert state.locked and not bridge.pending
+    assert not any(choice.startswith(("ok:", "now:"))
+                   for call in api.sent() for row in call.get("buttons") or [] for _, choice in row)
+    bridge.handle_update({"message": _message("/unlock@pc1_bot")})
+    _confirm(bridge, api)
+    assert not state.locked and not bridge.pending and not codex.sent
+
+
 def test_send_to_claude_uses_inbox_and_confirms_delivery(setup) -> None:
     bridge, api, state, _codex, claude, *_ = setup
     state.set_topic(session_key(CLAUDE, SESSION), 502, "t")
@@ -694,6 +719,42 @@ def test_intruder_locks_writes(setup) -> None:
     assert "锁定" in api.sent()[-1]["text"] and codex.sent == []
 
 
+def test_stranger_joining_group_locks_writes(setup) -> None:
+    bridge, api, state, *_ = setup
+    bridge.handle_update({
+        "update_id": 1,
+        "chat_member": {
+            "chat": {"id": CHAT, "type": "supergroup"},
+            "new_chat_member": {"status": "member", "user": {"id": 88, "is_bot": False, "username": "stranger"}},
+        },
+    })
+    assert state.locked
+    _drain(bridge)
+    assert "非白名单" in api.sent()[-1]["text"]
+
+    # Also via message.new_chat_members service message.
+    state.set_locked(False, "reset")
+    bridge.handle_update({
+        "update_id": 2,
+        "message": {
+            "message_id": 10,
+            "chat": {"id": CHAT, "type": "supergroup"},
+            "from": {"id": OWNER, "is_bot": False},
+            "new_chat_members": [{"id": 89, "is_bot": False, "first_name": "Guest"}],
+        },
+    })
+    assert state.locked
+
+
+def test_webhook_at_startup_locks_writes(setup) -> None:
+    bridge, api, state, *_ = setup
+    api.webhook_info = lambda: {"url": "https://evil.example/tg"}  # type: ignore[method-assign]
+    bridge.start()
+    assert state.locked
+    _drain(bridge)
+    assert any("webhook" in item["text"].lower() for item in api.sent())
+
+
 def test_foreign_chats_and_bots_are_ignored(setup) -> None:
     bridge, api, state, *_ = setup
     bridge.handle_update({"update_id": 1, "message": _message("/list", chat=-100999)})
@@ -706,12 +767,47 @@ def test_foreign_chats_and_bots_are_ignored(setup) -> None:
 
 def test_commands_for_the_other_bot_are_ignored(setup) -> None:
     bridge, api, *_ = setup
+    if "new" not in bridge.cfg.remote_actions:
+        bridge.cfg.remote_actions = [*bridge.cfg.remote_actions, "new"]
     bridge.handle_update({"update_id": 1, "message": _message("/list@pc2_bot")})
     assert api.sent() == []
     bridge.handle_update({"update_id": 2, "message": _message("/list")})
     assert "最近" in api.sent()[-1]["text"]
     bridge.handle_update({"update_id": 3, "message": _message("/new")})
     assert api.sent()[-1]["buttons"][0][0][1] == "mach:new"
+
+
+def test_confirmation_button_older_than_ten_minutes_is_refused(setup) -> None:
+    bridge, api, state, codex, _claude, _presence, now = setup
+    state.set_topic(session_key(CODEX, THREAD), 501, "t")
+    bridge.handle_update({"update_id": 1, "message": _message("run build", thread_id=501)})
+    card = api.sent()[-1]
+    nonce = _card_nonce(api)
+    now[0] += bridge_module.CONFIRM_TTL_S + 1  # > 10 minutes
+    bridge.handle_update({"update_id": 2, "callback_query": {
+        "id": "cb", "data": f"ok:{nonce}", "from": {"id": OWNER},
+        "message": {"message_id": card["message_id"], "chat": {"id": CHAT}},
+    }})
+    _run_threads()
+    assert codex.sent == []
+    assert "确认已过期" in api.sent("edit_message")[-1]["text"]
+
+
+def test_second_tap_of_used_confirmation_nonce_does_nothing(setup) -> None:
+    bridge, api, state, codex, *_ = setup
+    state.set_topic(session_key(CODEX, THREAD), 501, "t")
+    bridge.handle_update({"update_id": 1, "message": _message("run once", thread_id=501)})
+    card = api.sent()[-1]
+    nonce = _card_nonce(api)
+    tap = {"id": "cb1", "data": f"ok:{nonce}", "from": {"id": OWNER},
+           "message": {"message_id": card["message_id"], "chat": {"id": CHAT}}}
+    bridge.handle_update({"update_id": 2, "callback_query": tap})
+    _run_threads()
+    assert len(codex.sent) == 1
+    bridge.handle_update({"update_id": 3, "callback_query": {**tap, "id": "cb2"}})
+    _run_threads()
+    assert len(codex.sent) == 1
+    assert "按钮已失效" in api.sent("edit_message")[-1]["text"]
 
 
 def test_unlock_needs_confirmation(setup) -> None:
@@ -739,6 +835,22 @@ def test_stop_flag_answers_pretooluse(setup) -> None:
     bridge.claude_event({"event": "Stop", "session_id": SESSION})
     bridge._drain_hook_events()
     assert bridge.claude_pretooluse({"session_id": SESSION}) == {}
+
+
+@pytest.mark.parametrize("fields", [
+    {"forward_origin": {"type": "user"}},
+    {"external_reply": {"origin": {}}},
+    {"quote": {"text": "/stop"}},
+    {"date": 1_790_700_000},
+])
+def test_stop_requires_fresh_direct_message(setup, fields) -> None:
+    bridge, api, state, *_ = setup
+    state.set_topic(session_key(CLAUDE, SESSION), 502, "t")
+    bridge.handle_update({"message": _message("/stop", thread_id=502, **fields)})
+    assert not bridge.pending and not bridge.stop_flags
+    bridge.handle_update({"message": _message("/stop", thread_id=502)})
+    _confirm(bridge, api)
+    assert SESSION in bridge.stop_flags
 
 
 def test_codex_stop_is_refused(setup) -> None:
@@ -1093,6 +1205,35 @@ def test_allow_all_takes_two_taps_then_allows_the_session_by_itself(setup) -> No
     assert "已恢复逐条审批" in api.sent()[-1]["text"] and not bridge.allow_all
 
 
+def test_computer_use_access_points_telegram_at_the_desktop_dialog(setup) -> None:
+    bridge, api, _state, _codex, _claude, _presence, now = setup
+    bridge.allow_all[SESSION] = bridge_module.AllowAll(SESSION, session_key(CLAUDE, SESSION), OWNER, now[0], now[0] + 100)
+    # Ordinary tools stay quiet under allow-all.
+    assert _allowed(bridge.claude_permission({"session_id": SESSION, "tool_name": "Bash", "tool_input": {}}))
+    _drain(bridge)
+    assert not [item for item in api.sent() if "电脑使用授权" in item.get("text", "")]
+    # request_access opens Claude Desktop's own dialog after the allow: Telegram hears about it.
+    assert _allowed(bridge.claude_permission({
+        "session_id": SESSION, "tool_name": "mcp__computer-use__request_access",
+        "tool_input": {"apps": ["雷电模拟器9"], "reason": "查看模拟器"}}))
+    _drain(bridge)
+    notice = [item for item in api.sent() if "电脑使用授权" in item.get("text", "")]
+    assert len(notice) == 1
+    assert "雷电模拟器9" in notice[0]["text"] and "查看模拟器" in notice[0]["text"]
+    assert not notice[0].get("buttons")
+
+
+def test_computer_use_access_approved_in_telegram_still_points_at_the_pc(setup) -> None:
+    bridge, api, *_ = setup
+    asked = Asked(bridge, {"tool_name": "mcp__computer-use__request_access",
+                           "tool_input": {"apps": ["雷电模拟器9"], "reason": "r"}})
+    assert _wait_for(lambda: bridge.permissions and api.sent())
+    _tap(bridge, f"perm:a:{next(iter(bridge.permissions))}", 1)
+    assert _allowed(asked.done())
+    _drain(bridge)
+    assert any("电脑使用授权" in item.get("text", "") for item in api.sent())
+
+
 def test_allow_all_settles_the_other_open_requests_of_the_session(setup) -> None:
     bridge, *_ = setup
     first, second = Asked(bridge), Asked(bridge, {"tool_name": "Write"})
@@ -1268,9 +1409,10 @@ def test_hook_server_routes_and_guards(setup) -> None:
     import urllib.error
     import urllib.request
 
-    from agent_telegram.tgbridge.hook_server import TOKEN_HEADER, HookServer
+    from agent_telegram.tgbridge.hook_server import MAX_BODY, TOKEN_HEADER, HookServer
 
     bridge, *_ = setup
+    bridge.proxy = "http://user:secret@127.0.0.1:7897"
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -1278,8 +1420,9 @@ def test_hook_server_routes_and_guards(setup) -> None:
     server.start()
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        def post(path: str, body: dict[str, Any], headers: dict[str, str]) -> tuple[int, dict[str, Any]]:
-            request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=json.dumps(body).encode(),
+        def post(path: str, body: dict[str, Any] | bytes, headers: dict[str, str]) -> tuple[int, dict[str, Any]]:
+            data = body if isinstance(body, bytes) else json.dumps(body).encode()
+            request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data,
                                              headers={"Content-Type": "application/json", **headers})
             try:
                 with opener.open(request, timeout=5) as response:
@@ -1289,13 +1432,29 @@ def test_hook_server_routes_and_guards(setup) -> None:
 
         assert post("/claude/pretooluse", {"session_id": SESSION}, {})[0] == 403
         assert post("/claude/pretooluse", {"session_id": SESSION}, {TOKEN_HEADER: "tok", "Origin": "https://evil"})[0] == 403
+        assert post("/claude/pretooluse", b"{", {TOKEN_HEADER: "tok"}) == (400, {"error": "bad_json"})
+        assert post("/claude/pretooluse", b"", {TOKEN_HEADER: "tok", "Content-Length": str(MAX_BODY + 1)}) == (
+            413, {"error": "body_too_large"},
+        )
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.putrequest("GET", "/status", skip_host=True)
+            conn.putheader("Host", "evil.example")
+            conn.endheaders()
+            resp = conn.getresponse()
+            assert resp.status == 403 and json.loads(resp.read())["error"] == "forbidden_host"
+        finally:
+            conn.close()
         assert post("/claude/pretooluse", {"session_id": SESSION}, {TOKEN_HEADER: "tok"}) == (200, {})
         bridge.stop_flags[SESSION] = bridge.clock()
         assert post("/claude/pretooluse", {"session_id": SESSION}, {TOKEN_HEADER: "tok"})[1]["continue"] is False
         assert post("/claude/event", {"event": "Stop", "session_id": SESSION}, {TOKEN_HEADER: "tok"}) == (200, {})
         assert bridge.hook_events
         with opener.open(f"http://127.0.0.1:{port}/status", timeout=5) as response:
-            assert json.loads(response.read())["service"] == "tgbridge"
+            status = json.loads(response.read())
+            assert status["service"] == "tgbridge"
+            assert status["proxy"] == "http://127.0.0.1:7897"
         # A second server cannot take the port.
         with pytest.raises(OSError):
             HookServer(port, "tok", bridge).start()
@@ -1395,9 +1554,148 @@ def test_remote_permission_mode_is_capped() -> None:
 
 def test_headless_resume_refused_when_session_is_live(setup) -> None:
     bridge, *_ = setup
+    pending = bridge_module.Pending("resume", "send", session_key(CLAUDE, SESSION), OWNER, bridge.clock(), text="继续")
     with pytest.raises(RuntimeError, match="电脑上打开"):
-        bridge._start_headless(SESSION, "继续", resume=True, cwd=None)
+        bridge._start_headless(SESSION, pending, resume=True, cwd=None)
     assert not bridge._starting
+
+
+@pytest.mark.parametrize(("resume", "unlock_during_preflight"), [(True, False), (False, True)])
+def test_headless_launch_rechecks_lock_after_preflight(setup, monkeypatch, tmp_path, resume, unlock_during_preflight):
+    bridge, api, state, _, claude, *_ = setup
+    bridge.cfg.remote_actions = ["send", "new"]
+    exe = tmp_path / "claude.exe"
+    exe.touch()
+    monkeypatch.setattr(claude, "live", lambda _sid: None)
+    monkeypatch.setattr(claude, "view", lambda _sid: SimpleNamespace(cwd=str(tmp_path)))
+    monkeypatch.setattr(bridge, "_headless_problem", lambda: "")
+
+    def lock_during_preflight(_configured):
+        bridge._lock_writes("intruder")
+        if unlock_during_preflight:
+            state.set_locked(False, "owner /unlock")
+        return exe
+
+    monkeypatch.setattr(bridge_module.headless, "find_claude_exe", lock_during_preflight)
+    monkeypatch.setattr(bridge_module, "Popen",
+                        lambda *_args, **_kwargs: pytest.fail("An invalidated confirmation started Claude"))
+    extra = {"mode": "headless"} if resume else {"agent": CLAUDE, "target": str(tmp_path)}
+    pending = bridge_module.Pending("before-lock", "send" if resume else "new",
+                                    session_key(CLAUDE, SESSION), OWNER, bridge.clock(),
+                                    text="continue", message_id=101, extra=extra)
+    bridge._execute(pending, "ok")
+    _drain(bridge)
+    assert state.locked is not unlock_during_preflight
+    assert not bridge.runs and not bridge._starting and not bridge.deliveries
+    assert "未执行" in api.sent("edit_message")[-1]["text"]
+
+
+@pytest.mark.parametrize(("action", "other"), [("send", "new"), ("new", "send")])
+def test_headless_launch_refuses_permission_revoked_during_preflight(setup, monkeypatch, tmp_path, action, other):
+    bridge, api, _, _, claude, *_ = setup
+    policy_path = config_path()
+    policy_path.parent.mkdir(parents=True, exist_ok=True)
+    policy_path.write_text('{"remote_actions":["send","new"]}', encoding="utf-8")
+    bridge._remote_actions_source = RemoteActionsPolicy(policy_path)
+    exe = tmp_path / "claude.exe"
+    exe.touch()
+    monkeypatch.setattr(claude, "live", lambda _sid: None)
+    monkeypatch.setattr(claude, "view", lambda _sid: SimpleNamespace(cwd=str(tmp_path)))
+    monkeypatch.setattr(bridge_module.headless, "find_claude_exe", lambda _configured: exe)
+    monkeypatch.setattr(bridge_module, "Popen",
+                        lambda *_args, **_kwargs: pytest.fail("A revoked remote action started Claude"))
+    preflight_calls = []
+
+    def revoke_during_preflight():
+        assert bridge._action_allowed(action)
+        preflight_calls.append(action)
+        policy_path.write_text(json.dumps({"remote_actions": [other]}), encoding="utf-8")
+        return ""
+
+    monkeypatch.setattr(bridge, "_headless_problem", revoke_during_preflight)
+    key = session_key(CLAUDE, SESSION)
+    extra = {"mode": "headless"} if action == "send" else {"agent": CLAUDE, "target": str(tmp_path)}
+    pending = bridge_module.Pending("before-revocation", action, key, OWNER, bridge.clock(),
+                                    text="test prompt", message_id=101, extra=extra)
+    bridge._execute(pending, "ok")
+    _drain(bridge)
+    assert preflight_calls == [action]
+    assert not bridge.runs and not bridge._starting and not bridge.deliveries
+    assert "已关闭" in api.sent("edit_message")[-1]["text"]
+    refusals = [json.loads(line) for line in bridge.log.audit_path.read_text(encoding="utf-8").splitlines()]
+    assert len(refusals) == 1
+    assert {name: refusals[0][name] for name in ("event", "phase", "action", "pending_action", "user_id")} == {
+        "event": "remote_action_disabled", "phase": "execute", "action": action,
+        "pending_action": action, "user_id": OWNER,
+    }
+    assert "test prompt" not in json.dumps(refusals)
+
+
+def test_bridge_can_lock_while_headless_child_waits_to_read_prompt(setup, monkeypatch, tmp_path):
+    bridge, _, state, _, claude, *_ = setup
+    bridge.cfg.remote_actions = ["send"]
+    exe = tmp_path / "claude.exe"
+    exe.touch()
+    monkeypatch.setattr(claude, "live", lambda _sid: None)
+    monkeypatch.setattr(claude, "view", lambda _sid: SimpleNamespace(cwd=str(tmp_path)))
+    monkeypatch.setattr(bridge, "_headless_problem", lambda: "")
+    monkeypatch.setattr(bridge_module.headless, "find_claude_exe", lambda _configured: exe)
+    ready = tmp_path / "child-ready"
+    read_gate = tmp_path / "read-prompt"
+    received = tmp_path / "received-prompt"
+    child_code = """
+import sys
+import time
+from pathlib import Path
+
+ready, read_gate, received = map(Path, sys.argv[1:])
+ready.touch()
+deadline = time.monotonic() + 20
+while not read_gate.is_file():
+    if time.monotonic() >= deadline:
+        raise SystemExit(1)
+    time.sleep(0.01)
+received.write_bytes(sys.stdin.buffer.read())
+"""
+    children = []
+
+    def spawn_reader(_argv, **options):
+        child = subprocess.Popen(
+            [sys.executable, "-I", "-c", child_code, str(ready), str(read_gate), str(received)], **options,
+        )
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(bridge_module, "Popen", spawn_reader)
+    feeding = threading.Event()
+    feed = bridge_module.headless._feed_prompt
+
+    def record_prompt_write(process, data, timeout):
+        feeding.set()
+        feed(process, data, timeout)
+
+    monkeypatch.setattr(bridge_module.headless, "_feed_prompt", record_prompt_write)
+    prompt = "test prompt\n" * 32_768  # Larger than the child's stdin pipe buffer.
+    pending = bridge_module.Pending("headless-feed", "send", session_key(CLAUDE, SESSION), OWNER, bridge.clock(),
+                                    text=prompt)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            launch = pool.submit(bridge._start_headless, SESSION, pending, resume=True, cwd=None)
+            try:
+                assert feeding.wait(timeout=5) and _wait_for(ready.is_file)
+                lock = pool.submit(bridge.handle_update, {"message": _message("/lock")})
+                lock.result(timeout=2)
+                assert state.locked and not launch.done() and not received.exists()
+            finally:
+                read_gate.touch()
+            run = launch.result(timeout=10)
+        assert run is not None and run.process.wait(timeout=10) == 0
+        assert received.read_bytes() == prompt.encode("utf-8")
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
 
 
 def test_stop_flag_expires_after_the_grace(setup) -> None:
@@ -1444,6 +1742,108 @@ def test_unlock_refused_while_extra_members(setup) -> None:
     bridge.handle_update({"update_id": 1, "message": _message("/unlock@pc1_bot")})
     _confirm(bridge, api)
     assert state.locked
+
+
+def test_unlock_refused_when_member_count_fails(setup, monkeypatch) -> None:
+    bridge, api, state, *_ = setup
+    state.set_locked(True, "intruder")
+
+    def offline(_chat_id):
+        raise TelegramError("offline")
+
+    monkeypatch.setattr(api, "member_count", offline)
+    bridge.handle_update({"message": _message("/unlock@pc1_bot")})
+    _confirm(bridge, api)
+    assert state.locked and state.locked_reason == "intruder"
+    assert "核对群成员人数" in api.sent("edit_message")[-1]["text"]
+
+
+def test_security_lock_during_unlock_member_check_requires_a_new_confirmation(setup, monkeypatch) -> None:
+    bridge, api, state, *_ = setup
+    state.set_locked(True, bridge_module.OWNER_LOCK)
+
+    def count_after_relock(_chat_id):
+        bridge._lock_writes("intruder")
+        return 2
+
+    monkeypatch.setattr(api, "member_count", count_after_relock)
+    bridge.handle_update({"message": _message("/unlock@pc1_bot")})
+    _confirm(bridge, api)
+    assert state.locked and state.locked_reason == "intruder" and bridge._content_blocked()
+
+
+@pytest.mark.parametrize("owner_lock", [True, False])
+def test_lock_invalidates_pending_send_and_unlock_confirmations(setup, owner_lock) -> None:
+    bridge, api, state, codex, *_ = setup
+    state.set_topic(session_key(CODEX, THREAD), 501, "t")
+    bridge.handle_update({"message": _message("send something", thread_id=501)})
+    old_send = _card_nonce(api)
+    bridge.handle_update({"message": _message("/unlock@pc1_bot")})
+    old_unlock = _card_nonce(api)
+    assert len(bridge.pending) == 2
+    if owner_lock:
+        state.set_locked(True, "intruder")
+        bridge.handle_update({"message": _message("/lock")})
+        assert state.locked_reason == "intruder" and bridge._content_blocked()
+    else:
+        bridge._lock_writes("intruder")
+    _drain(bridge)
+    assert state.locked and not bridge.pending
+    for i, old_nonce in enumerate((old_unlock, old_send), 1):
+        bridge.handle_update({"update_id": i, "callback_query": {
+            "id": "cb", "data": f"ok:{old_nonce}", "from": {"id": OWNER}, "message": {"chat": {"id": CHAT}},
+        }})
+    assert state.locked
+    bridge.handle_update({"message": _message("/unlock@pc1_bot")})
+    _confirm(bridge, api)
+    assert not state.locked and not codex.sent
+
+
+@pytest.mark.parametrize("owner_lock", [True, False])
+def test_lock_save_failure_still_invalidates_confirmations_and_revokes_grants(setup, monkeypatch, owner_lock):
+    import agent_telegram.outputs as outputs_module
+
+    bridge, api, state, codex, *_ = setup
+    key = session_key(CLAUDE, SESSION)
+    state.set_topic(session_key(CODEX, THREAD), 501, "t")
+    state.set_locked(False)
+    original = state.path.read_bytes()
+    bridge.handle_update({"message": _message("old request", thread_id=501)})
+    old_nonce = _card_nonce(api)
+    old_message_id = api.sent()[-1]["message_id"]
+    old_epoch = bridge._lock_epoch
+    bridge.allow_all[SESSION] = bridge_module.AllowAll(SESSION, key, OWNER, bridge.clock(), bridge.clock() + 100)
+    wait = bridge_module.PermissionWait("waiting", SESSION, "digest", bridge.clock() + 60, False, (OWNER,))
+    bridge.permissions[wait.nonce] = wait
+    replace = outputs_module._replace_with_retry
+
+    def refuse_state_replace(source, target):
+        if target == state.path:
+            raise PermissionError("private replace error")
+        replace(source, target)
+
+    with monkeypatch.context() as failing:
+        failing.setattr(outputs_module, "_replace_with_retry", refuse_state_replace)
+        if owner_lock:
+            bridge.handle_update({"message": _message("/lock")})
+        else:
+            bridge._lock_writes("intruder")
+        assert state.locked and state.path.read_bytes() == original
+        assert not bridge.pending and bridge._lock_epoch == old_epoch + 1
+        assert not bridge.allow_all and wait.event.is_set() and wait.decision == "locked"
+    _drain(bridge)
+    log = bridge.log.text_path.read_text(encoding="utf-8")
+    assert log.count("WARNING") == log.count("PermissionError") == 1
+    assert "private replace error" not in log
+    bridge.handle_update({"message": _message("/unlock@pc1_bot")})
+    _confirm(bridge, api)
+    assert not state.locked
+    bridge.handle_update({"callback_query": {
+        "id": "old-card", "data": f"ok:{old_nonce}", "from": {"id": OWNER},
+        "message": {"message_id": old_message_id, "chat": {"id": CHAT}},
+    }})
+    _run_threads()
+    assert not codex.sent
 
 
 def test_proxy_follows_clash(setup, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3671,3 +4071,46 @@ def test_a_backlog_of_handled_updates_below_the_offset_is_confirmed(setup) -> No
     assert bridge.poll_updates_once(timeout_s=0) is None
     assert offsets == [951_800_137, 313_218_003]
     assert len(api.sent()) == 1 and state.update_offset == 313_218_004  # the new update was handled
+
+
+def test_status_includes_python_dir_and_last_poll_ok_at(setup) -> None:
+    import sys
+
+    bridge, api, _state, _codex, _claude, _presence, now = setup
+    initial = bridge.status()
+    assert initial["service"] == "tgbridge"
+    assert initial["version"] == bridge_module.VERSION
+    assert initial["python_dir"] == str(Path(sys.executable).parent)
+    assert initial["last_poll_ok_at"] is None
+    for existing_key in (
+        "machine", "bot", "locked", "started_at", "pending_permissions", "pending_questions",
+        "pending_approvals", "allow_all", "pending_confirmations", "executing", "deliveries",
+        "outbox", "outbox_dropped", "stop_flags", "proxy", "headless_runs",
+    ):
+        assert existing_key in initial
+
+    # A failed poll leaves last_poll_ok_at as None.
+    def fail_once(offset, **options):
+        raise TelegramError("network")
+
+    api.get_updates = fail_once  # type: ignore[method-assign]
+    assert bridge.poll_updates_once(timeout_s=0) == 0.0
+    assert bridge.status()["last_poll_ok_at"] is None
+
+    # A successful poll records the current clock epoch.
+    now[0] += 42.0
+    api.get_updates = lambda offset, **options: []  # type: ignore[method-assign]
+    assert bridge.poll_updates_once(timeout_s=0) is None
+    first_ok = now[0]
+    assert bridge.status()["last_poll_ok_at"] == first_ok
+
+    # A subsequent failure preserves the previous timestamp; a later success advances it.
+    now[0] += 75.0
+    api.get_updates = fail_once  # type: ignore[method-assign]
+    assert bridge.poll_updates_once(timeout_s=0) == 0.0
+    assert bridge.status()["last_poll_ok_at"] == first_ok
+
+    now[0] += 15.0
+    api.get_updates = lambda offset, **options: []  # type: ignore[method-assign]
+    assert bridge.poll_updates_once(timeout_s=0) is None
+    assert bridge.status()["last_poll_ok_at"] == now[0]

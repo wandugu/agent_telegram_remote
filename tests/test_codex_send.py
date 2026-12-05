@@ -471,3 +471,132 @@ def test_wait_asks_the_app_only_now_and_then(make_ctx, codex_home) -> None:
     finally:
         finisher.cancel()
     assert result["final_message"] == "ok" and calls == [THREAD]  # only the check before waiting
+
+
+def test_codex_send_rechecks_live_remote_action_policy(make_ctx, codex_home) -> None:
+    from agent_telegram.tgbridge import config as tg_config
+    from agent_telegram.tgbridge.state import BridgeState
+
+    cfg_path = tg_config.config_path()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    rollout = codex_home.add(THREAD, "demo", [])
+    sent_calls: list[str] = []
+
+    def fake_send(thread_id: str, text: str, **_options: object) -> dict:
+        sent_calls.append(text)
+        turn = f"t-{len(sent_calls)}"
+        codex_home.write(rollout, [started(turn), delegated(turn, text), completed(turn, "ok")])
+        return {}
+
+    # 1) Disabled right before send -> JobFailure(reason=remote_action_disabled), nothing sent.
+    cfg_path.write_text(json.dumps({"remote_actions": ["answer"]}), encoding="utf-8")
+    with pytest.raises(JobFailure) as err:
+        run_codex_send(make_ctx("codex", _raw_params("hello", remote_action="send")), send=fake_send, poll_s=0.01)
+    assert err.value.details["reason"] == "remote_action_disabled"
+    assert sent_calls == []
+
+    # 2) Revoked while waiting in _wait_until_idle -> refused right before send(), nothing sent.
+    cfg_path.write_text(json.dumps({"remote_actions": ["answer", "send"]}), encoding="utf-8")
+    codex_home.write(rollout, [started("busy"), user_message("busy", "running")])
+
+    def revoke_and_finish() -> None:
+        cfg_path.write_text(json.dumps({"remote_actions": ["answer"]}), encoding="utf-8")
+        codex_home.write(rollout, [completed("busy", "done")])
+
+    timer = threading.Timer(0.15, revoke_and_finish)
+    timer.start()
+    try:
+        with pytest.raises(JobFailure) as wait_err:
+            run_codex_send(
+                make_ctx("codex", _raw_params("queued", remote_action="send", if_busy="wait")),
+                send=fake_send, poll_s=0.01, busy_check=lambda _id: None, app_recheck_s=60,
+            )
+    finally:
+        timer.cancel()
+    assert wait_err.value.details["reason"] == "remote_action_disabled"
+    assert sent_calls == []
+
+    # 3) Invalid or missing config.json fails closed -> nothing sent.
+    cfg_path.write_text("{corrupt", encoding="utf-8")
+    with pytest.raises(JobFailure) as bad_err:
+        run_codex_send(make_ctx("codex", _raw_params("hello", remote_action="send")), send=fake_send, poll_s=0.01)
+    assert bad_err.value.details["reason"] == "remote_action_disabled"
+    assert sent_calls == []
+
+    cfg_path.unlink()
+    with pytest.raises(JobFailure) as missing_err:
+        run_codex_send(make_ctx("codex", _raw_params("hello", remote_action="send")), send=fake_send, poll_s=0.01)
+    assert missing_err.value.details["reason"] == "remote_action_disabled"
+    assert sent_calls == []
+
+    # 4) Enabled for requested remote_action -> sends normally.
+    cfg_path.write_text(json.dumps({"remote_actions": ["answer"]}), encoding="utf-8")
+    BridgeState().set_locked(False)
+    res = run_codex_send(make_ctx("codex", _raw_params("reply", remote_action="answer")), send=fake_send, poll_s=0.01)
+    assert res["final_message"] == "ok" and len(sent_calls) == 1
+
+    # 5) Jobs without remote_action behave unchanged even when config disables all remote actions.
+    cfg_path.write_text(json.dumps({"remote_actions": []}), encoding="utf-8")
+    res_plain = run_codex_send(make_ctx("codex", _raw_params("plain")), send=fake_send, poll_s=0.01)
+    assert res_plain["final_message"] == "ok" and len(sent_calls) == 2
+
+
+def test_queued_telegram_send_rechecks_the_bridge_lock(make_ctx, codex_home) -> None:
+    from agent_telegram.tgbridge.config import config_path
+    from agent_telegram.tgbridge.state import BridgeState
+
+    path = config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"remote_actions":["send"]}', encoding="utf-8")
+    rollout = codex_home.add(THREAD, "demo", [started("busy"), user_message("busy", "running")])
+
+    def lock_while_waiting() -> None:
+        BridgeState().set_locked(True, "intruder")
+        codex_home.write(rollout, [completed("busy", "done")])
+
+    def unexpected_send(*args, **kwargs):
+        pytest.fail("The queued message was sent while the bridge was locked")
+
+    timer = threading.Timer(0.15, lock_while_waiting)
+    timer.start()
+    try:
+        with pytest.raises(JobFailure) as refused:
+            run_codex_send(
+                make_ctx("codex", _raw_params("queued", remote_action="send", if_busy="wait")),
+                send=unexpected_send, poll_s=0.01, busy_check=lambda _id: None, app_recheck_s=60,
+            )
+    finally:
+        timer.cancel()
+    assert refused.value.details["reason"] == "remote_writes_locked"
+
+
+@pytest.mark.parametrize("state_bytes", [None, b"{broken", b"{}", b'{"locked": 0}',
+                                         b'{"locked": true}', b'{"locked": false}'])
+def test_telegram_delivery_requires_explicit_unlocked_state_without_writing(make_ctx, codex_home, state_bytes):
+    from agent_telegram.tgbridge.config import config_path
+    from agent_telegram.tgbridge.state import STATE_FILE
+
+    config = config_path()
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text('{"remote_actions":["send"]}', encoding="utf-8")
+    state = config.with_name(STATE_FILE)
+    if state_bytes is not None:
+        state.write_bytes(state_bytes)
+    rollout = codex_home.add(THREAD, "demo", [])
+    send_calls = []
+
+    def send(_thread_id, text, **_options):
+        send_calls.append(text)
+        codex_home.write(rollout, [started("done"), delegated("done", text), completed("done", "ok")])
+        return {}
+
+    ctx = make_ctx("codex", _raw_params("hello", remote_action="send"))
+    if state_bytes == b'{"locked": false}':
+        assert run_codex_send(ctx, send=send, poll_s=0.01)["final_message"] == "ok"
+        assert len(send_calls) == 1
+    else:
+        with pytest.raises(JobFailure) as error:
+            run_codex_send(ctx, send=send, poll_s=0.01)
+        assert error.value.details["reason"] == "remote_writes_locked" and not send_calls
+    assert (state.read_bytes() if state.exists() else None) == state_bytes
+    assert sorted(config.parent.iterdir()) == sorted([config, state] if state_bytes is not None else [config])
